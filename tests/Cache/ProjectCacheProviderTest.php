@@ -96,7 +96,7 @@ final class ProjectCacheProviderTest extends TestCase
         }
     }
 
-    public function testClearCacheKeepsLegacyCustomTaintsButResetsSuccessfulRun(): void
+    public function testClearCacheRemovesLegacyCustomTaintsAndSuccessfulRun(): void
     {
         $config = new TestConfig();
         $config->cache_directory = $this->cache_directory;
@@ -121,7 +121,7 @@ final class ProjectCacheProviderTest extends TestCase
 
         Config::removeCacheDirectory($this->cache_directory);
 
-        self::assertSame('legacy mapping', file_get_contents($legacy));
+        self::assertFileDoesNotExist($legacy);
         self::assertFileDoesNotExist($directory . 'good_run');
         self::assertFileDoesNotExist($directory . AnalysisGeneration::REGISTRY);
         self::assertFileExists($directory . 'lock');

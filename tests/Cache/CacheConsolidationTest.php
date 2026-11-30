@@ -276,7 +276,7 @@ final class CacheConsolidationTest extends TestCase
 
         $this->assertSame(['lock' => ''], $this->contentsIn($busy));
         $this->assertFileDoesNotExist($generation_taints);
-        $this->assertSame('shared taints', file_get_contents($shared_taints));
+        $this->assertFileDoesNotExist($shared_taints);
         $reader = new Cache($config, 'test_subdir', [], CacheMode::ReadOnly);
         $reader->setAnalysisPhpVersion(8_04_00);
         $this->assertTrue($reader->isCold());

@@ -4030,7 +4030,7 @@ final class Config
     }
 
     /** Returns false if a generation was skipped or another process added files during the walk. */
-    private static function clearCacheDirectory(string $dir, bool $inside_version = false): bool
+    private static function clearCacheDirectory(string $dir): bool
     {
         clearstatcache(true, $dir);
         if (!is_dir($dir)) {
@@ -4063,7 +4063,6 @@ final class Config
                 }
                 $objects = self::cacheDirectoryEntries($dir);
             }
-            $inside_version = $inside_version || $version_directory;
 
             $cleared = true;
             // A process may already have opened the guard even if it does not hold a lock yet.
@@ -4073,16 +4072,11 @@ final class Config
                 if ($object === '.' || $object === '..' || ($lock !== null && $object === Cache::LOCK_FILE)) {
                     continue;
                 }
-                if (!$inside_version && $object === AnalysisGeneration::REGISTRY) {
-                    // the project-wide mapping of older Psalm versions, which their entries may still need
-                    $keep_directory = true;
-                    continue;
-                }
 
                 $path = $dir . '/' . $object;
                 clearstatcache(true, $path);
                 if (is_dir($path) && !is_link($path)) {
-                    if (!self::clearCacheDirectory($path, $inside_version)) {
+                    if (!self::clearCacheDirectory($path)) {
                         $cleared = false;
                     }
                     $keep_directory = $keep_directory || is_dir($path);
