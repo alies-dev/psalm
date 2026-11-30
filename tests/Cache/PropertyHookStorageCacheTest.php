@@ -14,6 +14,7 @@ use Psalm\Storage\PropertyHookStorage;
 use Psalm\Storage\PropertyStorage;
 use Psalm\Tests\TestCase;
 use Psalm\Type;
+use Symfony\Component\Filesystem\Filesystem;
 
 use function dirname;
 use function filemtime;
@@ -89,7 +90,7 @@ final class PropertyHookStorageCacheTest extends TestCase
             self::assertNotNull($files->getLatestFromCache($path, $code));
         } finally {
             unset($classes, $files, $old_classes, $old_files);
-            Config::removeCacheDirectory($cache_directory);
+            (new Filesystem())->remove($cache_directory);
         }
     }
 }

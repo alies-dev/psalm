@@ -25,6 +25,7 @@ use Psalm\Tests\TestCase;
 use Psalm\Tests\TestConfig;
 use ReflectionProperty;
 use RuntimeException;
+use Symfony\Component\Filesystem\Filesystem;
 
 use function array_diff;
 use function array_values;
@@ -36,6 +37,7 @@ use function function_exists;
 use function glob;
 use function hash;
 use function ini_set;
+use function is_readable;
 use function is_writable;
 use function memory_get_usage;
 use function microtime;
@@ -95,7 +97,7 @@ final class CacheTest extends TestCase
     #[Override]
     public static function tearDownAfterClass(): void
     {
-        Config::removeCacheDirectory(self::$cache_root);
+        (new Filesystem())->remove(self::$cache_root);
 
         parent::tearDownAfterClass();
     }
@@ -812,6 +814,42 @@ final class CacheTest extends TestCase
         self::assertSame('kept in memory', $cache->getItem(self::KEY, 'new hash'));
     }
 
+    public function testVersionSwitchDropsDiskSnapshotsButKeepsMemoryEntries(): void
+    {
+        $config = $this->newConfig();
+        $config->array_cache = true;
+        $writer = new Cache($config, 'test');
+        $reader = new Cache($config, 'test', [], CacheMode::ReadOnly);
+        $memory = new Cache($config, 'test', [], CacheMode::Memory);
+        $caches = [$writer, $reader, $memory];
+        foreach ($caches as $cache) {
+            $cache->setAnalysisPhpVersion(8_04_00);
+        }
+        $writer->saveItem(self::KEY, 'disk', 'hash');
+        $writer->saveItem('rewrite', 'old', 'hash');
+        $writer->saveItem('local', 'disk', 'hash');
+        self::assertSame('disk', $reader->getItem(self::KEY, 'hash'));
+        self::assertSame('disk', $reader->getItem('local', 'hash'));
+        $reader->saveItem('local', 'read-only save', 'hash');
+        $memory->saveItem(self::KEY, 'memory save', 'hash');
+
+        foreach ($caches as $cache) {
+            $cache->setAnalysisPhpVersion(8_03_00);
+        }
+        self::assertNull($memory->getItem(self::KEY, 'hash'));
+        Config::removeCacheDirectory($this->entryDirectory());
+        foreach ($caches as $cache) {
+            $cache->setAnalysisPhpVersion(8_04_00);
+        }
+
+        self::assertNull($writer->getItem(self::KEY, 'hash'));
+        self::assertNull($reader->getItem(self::KEY, 'hash'));
+        self::assertSame('read-only save', $reader->getItem('local', 'hash'));
+        self::assertSame('memory save', $memory->getItem(self::KEY, 'hash'));
+        $writer->saveItem('rewrite', 'rewritten', 'hash');
+        self::assertSame('rewritten', $reader->getItem('rewrite', 'hash'));
+    }
+
     public function testReadOnlyCacheTellsWhetherItIsCold(): void
     {
         self::assertTrue($this->newReadOnlyCache()->isCold());
@@ -821,6 +859,27 @@ final class CacheTest extends TestCase
         self::assertFalse($this->newReadOnlyCache()->isCold());
     }
 
+    public function testReadOnlyCacheIsWarmWhenItCannotListReadableEntries(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            self::markTestSkipped('needs a searchable directory that cannot be listed');
+        }
+
+        $this->newCache()->saveItem(self::KEY, 'written', 'hash');
+        $directory = $this->entryDirectory();
+        chmod($directory, 0o111);
+        try {
+            if (is_readable($directory)) {
+                self::markTestSkipped('the directory remains readable');
+            }
+            $cache = $this->newReadOnlyCache();
+            self::assertFalse($cache->isCold());
+            self::assertSame('written', $cache->getItem(self::KEY, 'hash'));
+        } finally {
+            chmod($directory, 0o755);
+        }
+    }
+
     public function testReadOnlyCacheWithALockItCannotOpenRaisesNothing(): void
     {
         if (DIRECTORY_SEPARATOR === '\\' || (function_exists('posix_getuid') && posix_getuid() === 0)) {
@@ -828,16 +887,40 @@ final class CacheTest extends TestCase
         }
 
         $this->newCache()->saveItem(self::KEY, 'written', 'hash');
-        // what --clear-cache deleting the lock between is_file() and fopen() looks like to the reader
-        chmod($this->entryDirectory() . '/lock', 0o000);
+        $lock_path = $this->entryDirectory() . '/lock';
+        chmod($lock_path, 0o000);
 
-        $cache = $this->newReadOnlyCache();
-        $item = null;
-        // the first read opens the cache
-        self::assertSame([], self::errorsRaisedBy(static function () use ($cache, &$item): void {
-            $item = $cache->getItem(self::KEY, 'hash');
-        }));
-        self::assertSame('written', $item);
+        try {
+            $cache = $this->newReadOnlyCache();
+            $item = null;
+            self::assertSame([], self::errorsRaisedBy(static function () use ($cache, &$item): void {
+                $item = $cache->getItem(self::KEY, 'hash');
+            }));
+            self::assertSame('written', $item);
+        } finally {
+            chmod($lock_path, 0o600);
+        }
+    }
+
+    public function testClearCacheRefusesUnreadableLockWithoutRemovingEntries(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\' || !function_exists('posix_getuid') || posix_getuid() === 0) {
+            self::markTestSkipped('needs a file its owner cannot read');
+        }
+
+        $this->newCache()->saveItem(self::KEY, 'written', 'hash');
+        $directory = $this->entryDirectory();
+        $lock_path = $directory . '/lock';
+        chmod($lock_path, 0o000);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('Could not open cache lock ' . $lock_path);
+        try {
+            Config::removeCacheDirectory($directory);
+        } finally {
+            chmod($lock_path, 0o600);
+            self::assertSame('written', $this->newReadOnlyCache()->getItem(self::KEY, 'hash'));
+        }
     }
 
     /** @return Cache<string> */

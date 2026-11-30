@@ -6,9 +6,11 @@ namespace Psalm\Tests\Cache;
 
 use Amp\Serialization\SerializationException;
 use Override;
+use PHPUnit\Framework\Attributes\RequiresOperatingSystem;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use Psalm\Config;
 use Psalm\Internal\Cache;
+use Psalm\Internal\CacheMode;
 use Psalm\Internal\Provider\FileStorageCacheProvider;
 use Psalm\Internal\Provider\FileStorageProvider;
 use Psalm\Internal\RuntimeCaches;
@@ -16,35 +18,59 @@ use Psalm\Internal\ZstdSerializer;
 use Psalm\Storage\FileStorage;
 use Psalm\Tests\TestCase;
 use ReflectionProperty;
+use Symfony\Component\Filesystem\Filesystem;
 
 use function array_keys;
 use function array_map;
 use function basename;
+use function clearstatcache;
 use function count;
+use function dirname;
+use function fclose;
 use function file_get_contents;
 use function file_put_contents;
+use function fileinode;
+use function flock;
+use function fopen;
+use function fread;
+use function fstat;
+use function fwrite;
 use function glob;
 use function hash;
 use function hash_final;
 use function hash_init;
 use function hash_update;
 use function implode;
+use function is_file;
 use function mkdir;
 use function pack;
+use function pcntl_fork;
+use function pcntl_waitpid;
+use function pcntl_wexitstatus;
+use function pcntl_wifexited;
 use function random_bytes;
 use function rename;
 use function restore_error_handler;
 use function set_error_handler;
 use function sort;
+use function stream_set_timeout;
+use function stream_socket_pair;
 use function strlen;
 use function substr;
 use function substr_replace;
+use function symlink;
 use function sys_get_temp_dir;
 use function uniqid;
 use function unlink;
 
 use const DIRECTORY_SEPARATOR;
 use const GLOB_ONLYDIR;
+use const LOCK_EX;
+use const LOCK_NB;
+use const LOCK_SH;
+use const STREAM_IPPROTO_IP;
+use const STREAM_PF_UNIX;
+use const STREAM_SOCK_STREAM;
 
 final class CacheConsolidationTest extends TestCase
 {
@@ -70,7 +96,7 @@ final class CacheConsolidationTest extends TestCase
     #[Override]
     public static function tearDownAfterClass(): void
     {
-        Config::removeCacheDirectory(self::$cache_root);
+        (new Filesystem())->remove(self::$cache_root);
 
         parent::tearDownAfterClass();
     }
@@ -177,6 +203,215 @@ final class CacheConsolidationTest extends TestCase
             $this->assertNull($reader->getItem('missing', null));
             $this->assertNull($reader->getHash('missing'));
         }
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testConsolidationSkipsBusyVersionAndConsolidatesIdleSibling(): void
+    {
+        $cache = $this->newCache(false, 'off');
+        [$busy, $idle] = $this->populateVersionSiblings($cache);
+        $before = $this->contentsIn($busy);
+
+        $this->withGenerationLock($busy . 'lock', LOCK_EX, function () use ($cache, $busy, $idle, $before): void {
+            $cache->consolidate();
+
+            $this->assertSame($before, $this->contentsIn($busy));
+            $this->assertFileExists($idle . 'consolidated');
+            $this->assertFileDoesNotExist($idle . hash('xxh128', 'sibling'));
+        });
+
+        $this->assertSame(['carried'], $cache->getItem('carried'));
+        $cache->consolidate();
+
+        $this->assertFileDoesNotExist($busy . hash('xxh128', 'loose'));
+        $this->assertFileDoesNotExist($busy . 'writer.tmp');
+        $this->assertSame(['carried'], $cache->getItem('carried'));
+        $this->assertSame(['loose'], $cache->getItem('loose'));
+        $cache->setAnalysisPhpVersion(8_03_00);
+        $this->assertSame(['sibling'], $cache->getItem('sibling'));
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testClearCacheSkipsBusyVersionAndKeepsLockInodes(): void
+    {
+        $config = $this->newConfig(false, 'off');
+        $project = $config->getCacheDirectory();
+        $this->assertNotNull($project);
+        $cache = new Cache($config, 'test_subdir');
+        [$busy, $idle] = $this->populateVersionSiblings($cache);
+        $before = $this->contentsIn($busy);
+        $shared_taints = $project . DIRECTORY_SEPARATOR . 'custom_taints';
+        $generation_taints = $busy . 'metadata' . DIRECTORY_SEPARATOR . 'custom_taints';
+        mkdir(dirname($generation_taints));
+        file_put_contents($shared_taints, 'shared taints');
+        file_put_contents($generation_taints, 'generation taints');
+
+        // An opener may already have its handle when clearance takes the lock.
+        $idle_lock_path = $idle . 'lock';
+        $idle_opener = fopen($idle_lock_path, 'r+');
+        $this->assertNotFalse($idle_opener);
+        try {
+            $stat = fstat($idle_opener);
+            $this->assertNotFalse($stat);
+            $this->withGenerationLock($busy . 'lock', LOCK_SH, function () use (
+                $project,
+                $busy,
+                $idle,
+                $before,
+                $shared_taints,
+                $generation_taints,
+            ): void {
+                Config::removeCacheDirectory($project);
+
+                $this->assertSame($before, $this->contentsIn($busy));
+                $this->assertSame('generation taints', file_get_contents($generation_taints));
+                $this->assertSame('shared taints', file_get_contents($shared_taints));
+                $this->assertSame(['lock' => ''], $this->contentsIn($idle));
+            });
+            clearstatcache(true, $idle_lock_path);
+            $this->assertSame($stat['ino'], fileinode($idle_lock_path));
+        } finally {
+            fclose($idle_opener);
+        }
+
+        Config::removeCacheDirectory($project);
+
+        $this->assertSame(['lock' => ''], $this->contentsIn($busy));
+        $this->assertFileDoesNotExist($generation_taints);
+        $this->assertSame('shared taints', file_get_contents($shared_taints));
+        $reader = new Cache($config, 'test_subdir', [], CacheMode::ReadOnly);
+        $reader->setAnalysisPhpVersion(8_04_00);
+        $this->assertTrue($reader->isCold());
+        $this->assertNull($reader->getItem('carried'));
+    }
+
+    public function testConsolidationDetachesArrayCacheForEveryVersion(): void
+    {
+        $config = $this->newConfig(true, 'off');
+        $project = $config->getCacheDirectory();
+        $this->assertNotNull($project);
+        $cache = new Cache($config, 'test_subdir');
+        $versions = [8_03_00, 8_04_00];
+        foreach ($versions as $version) {
+            $cache->setAnalysisPhpVersion($version);
+            $cache->saveItem('read', ['old'], 'hash');
+            $cache->saveItem('rewrite', ['old'], 'hash');
+        }
+
+        $cache->consolidate();
+        Config::removeCacheDirectory($project);
+
+        $reader = new Cache($config, 'test_subdir', [], CacheMode::ReadOnly);
+        foreach ([8_04_00, 8_03_00] as $version) {
+            $cache->setAnalysisPhpVersion($version);
+            $this->assertNull($cache->getItem('read', 'hash'));
+            $cache->saveItem('rewrite', ['rewritten'], 'hash');
+
+            $reader->setAnalysisPhpVersion($version);
+            $this->assertSame(['rewritten'], $reader->getItem('rewrite', 'hash'));
+        }
+    }
+
+    public function testConsolidationRecoversLooseEntriesWithoutAVersionLock(): void
+    {
+        $cache = $this->newCache(false, 'off');
+        $cache->saveItem('key', ['value']);
+        unset($cache);
+        $directory = $this->directory();
+        unlink($directory . 'lock');
+
+        $this->newCache(false, 'off')->consolidate();
+
+        $this->assertFileDoesNotExist($directory . hash('xxh128', 'key'));
+        $this->assertSame(['value'], $this->newCache(false, 'off')->getItem('key'));
+    }
+
+    #[RequiresOperatingSystem('^(?!WIN)')]
+    public function testConsolidationDoesNotFollowSymlinkedVersionDirectories(): void
+    {
+        $cache = $this->newCache(false, 'off');
+        $cache->saveItem('key', ['value']);
+        unset($cache);
+        $directory = dirname($this->directory() . 'lock');
+        $outside = $this->cache_directory . DIRECTORY_SEPARATOR . 'outside';
+        rename($directory, $outside);
+        unlink($outside . '/lock');
+        symlink($outside, $directory);
+
+        $this->newCache(false, 'off')->consolidate();
+
+        $this->assertFileExists($outside . '/' . hash('xxh128', 'key'));
+        $this->assertFileDoesNotExist($outside . '/lock');
+    }
+
+    /** @return array{string, string} directories of the busy and idle generations */
+    private function populateVersionSiblings(Cache $cache): array
+    {
+        $cache->setAnalysisPhpVersion(8_04_00);
+        $cache->saveItem('carried', ['carried']);
+        $cache->consolidate();
+        $cache->saveItem('loose', ['loose']);
+        $busy = $this->directory();
+        file_put_contents($busy . 'writer.tmp', 'temporary');
+        $cache->setAnalysisPhpVersion(8_03_00);
+        $cache->saveItem('sibling', ['sibling']);
+        $cache->setAnalysisPhpVersion(8_04_00);
+
+        return [$busy, dirname($busy) . DIRECTORY_SEPARATOR . '80300' . DIRECTORY_SEPARATOR];
+    }
+
+    /** @return array<string, string|false> */
+    private function contentsIn(string $dir): array
+    {
+        $files = glob($dir . '*');
+        $this->assertNotFalse($files);
+        $contents = [];
+        foreach ($files as $file) {
+            if (is_file($file)) {
+                $contents[basename($file)] = file_get_contents($file);
+            }
+        }
+
+        return $contents;
+    }
+
+    /** @param callable(): void $operation */
+    private function withGenerationLock(string $path, int $mode, callable $operation): void
+    {
+        // Use another process: some flock implementations associate locks with the process.
+        $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        $this->assertNotFalse($pair);
+        [$parent, $child] = $pair;
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            $status = 1;
+            try {
+                fclose($parent);
+                stream_set_timeout($child, 5);
+                $lock = fopen($path, 'r+');
+                if ($lock !== false && flock($lock, $mode | LOCK_NB)
+                    && fwrite($child, 'L') === 1 && fread($child, 1) === 'D'
+                ) {
+                    $status = 0;
+                }
+            } finally {
+                exit($status);
+            }
+        }
+
+        fclose($child);
+        stream_set_timeout($parent, 5);
+        try {
+            $this->assertSame('L', fread($parent, 1), 'The other process acquired the generation lock');
+            $operation();
+            $this->assertSame(1, fwrite($parent, 'D'));
+        } finally {
+            fclose($parent);
+            pcntl_waitpid($pid, $status);
+        }
+        $this->assertTrue(pcntl_wifexited($status));
+        $this->assertSame(0, pcntl_wexitstatus($status), 'Maintenance completed before the other process unlocked');
     }
 
     public function testOpeningAConsolidatedCacheDoesNotLoadItsEntries(): void
@@ -606,7 +841,7 @@ final class CacheConsolidationTest extends TestCase
         foreach ([...$first, ...$second] as $key => [$item, $hash]) {
             $this->assertSame([$item], $reader->getItem($key, $hash));
         }
-        // consolidate() waits for the readers of the cache to be gone
+        // The reader would keep this generation from being consolidated.
         unset($reader);
 
         // 39 carried and 1 loose record are 4 times the 10 the dictionary was made for

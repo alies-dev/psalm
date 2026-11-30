@@ -6,10 +6,12 @@ namespace Psalm\Tests\Cache;
 
 use Override;
 use Psalm\Config;
+use Psalm\Internal\Cache;
 use Psalm\Internal\CacheMode;
 use Psalm\Internal\Provider\ProjectCacheProvider;
 use Psalm\Tests\TestCase;
 use Psalm\Tests\TestConfig;
+use Symfony\Component\Filesystem\Filesystem;
 
 use function microtime;
 use function mkdir;
@@ -38,7 +40,7 @@ final class ProjectCacheProviderTest extends TestCase
     #[Override]
     public static function tearDownAfterClass(): void
     {
-        Config::removeCacheDirectory(self::$cache_root);
+        (new Filesystem())->remove(self::$cache_root);
 
         parent::tearDownAfterClass();
     }
@@ -66,6 +68,23 @@ final class ProjectCacheProviderTest extends TestCase
         $this->readOnlyProvider()->saveCustomTaints(['count' => 1, 'custom' => [], 'map' => []]);
 
         self::assertSame(['.', '..'], scandir($this->cache_directory));
+    }
+
+    public function testClearCacheKeepsLegacyCustomTaintsButResetsSuccessfulRun(): void
+    {
+        $config = new TestConfig();
+        $config->cache_directory = $this->cache_directory;
+        $provider = new ProjectCacheProvider();
+        $mapping = ['count' => 1, 'custom' => [1 => 'request'], 'map' => ['request' => 1]];
+        $provider->saveCustomTaints($mapping);
+        $provider->processSuccessfulRun(microtime(true), 'dev');
+        (new Cache($config, 'test'))->saveItem('key', 'value');
+
+        Config::removeCacheDirectory($this->cache_directory);
+
+        self::assertSame($mapping, $provider->loadCustomTaints());
+        self::assertFalse($provider->canDiffFiles());
+        self::assertNull((new Cache($config, 'test'))->getItem('key'));
     }
 
     private function readOnlyProvider(): ProjectCacheProvider

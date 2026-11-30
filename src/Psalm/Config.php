@@ -35,6 +35,7 @@ use Psalm\Exception\ConfigNotFoundException;
 use Psalm\Internal\Analyzer\ClassLikeAnalyzer;
 use Psalm\Internal\Analyzer\FileAnalyzer;
 use Psalm\Internal\Analyzer\ProjectAnalyzer;
+use Psalm\Internal\Cache;
 use Psalm\Internal\CliUtils;
 use Psalm\Internal\Composer;
 use Psalm\Internal\EventDispatcher;
@@ -96,6 +97,8 @@ use function class_parents;
 use function clearstatcache;
 use function count;
 use function dirname;
+use function error_clear_last;
+use function error_get_last;
 use function explode;
 use function fclose;
 use function file_exists;
@@ -117,8 +120,8 @@ use function is_a;
 use function is_array;
 use function is_dir;
 use function is_file;
+use function is_link;
 use function is_readable;
-use function is_resource;
 use function is_string;
 use function is_writable;
 use function json_decode;
@@ -152,7 +155,6 @@ use function substr;
 use function substr_count;
 use function sys_get_temp_dir;
 use function unlink;
-use function usleep;
 use function version_compare;
 
 use const DIRECTORY_SEPARATOR;
@@ -163,6 +165,7 @@ use const LIBXML_ERR_FATAL;
 use const LIBXML_NONET;
 use const LIBXML_NOWARNING;
 use const LOCK_EX;
+use const LOCK_NB;
 use const PHP_EOL;
 use const PHP_VERSION_ID;
 use const PSALM_VERSION;
@@ -3849,83 +3852,132 @@ final class Config
         return $candidate_path;
     }
 
+    /** Clears idle cache entries without removing generation lock files. */
     public static function removeCacheDirectory(string $dir): void
     {
+        self::clearCacheDirectory($dir);
+    }
+
+    /** Returns false if a generation was skipped or another process added files during the walk. */
+    private static function clearCacheDirectory(string $dir, bool $inside_version = false): bool
+    {
         clearstatcache(true, $dir);
-        if (is_dir($dir)) {
-            $objects = scandir($dir, SCANDIR_SORT_NONE);
+        if (!is_dir($dir)) {
+            return true;
+        }
 
-            if ($objects === false) {
-                throw new UnexpectedValueException('Not expecting false here');
+        $version_directory = Cache::isVersionDirectory($dir);
+        $objects = $version_directory ? [] : self::cacheDirectoryEntries($dir);
+        $lock_path = $dir . '/' . Cache::LOCK_FILE;
+        $lock = null;
+        if ($version_directory || in_array(Cache::LOCK_FILE, $objects, true)) {
+            // Use the same inode even if the first writer has not opened this generation yet.
+            error_clear_last();
+            $lock = @fopen($lock_path, 'c');
+            if ($lock === false) {
+                $reason = error_get_last()['message'] ?? null;
+                throw new RuntimeException(
+                    'Could not open cache lock ' . $lock_path . ($reason === null ? '' : ': ' . $reason),
+                );
             }
+        }
 
+        try {
+            if ($lock !== null) {
+                if (!flock($lock, LOCK_EX | LOCK_NB, $would_block)) {
+                    if ($would_block === 1) {
+                        return false;
+                    }
+                    throw new RuntimeException('Could not acquire cache lock ' . $lock_path);
+                }
+                $objects = self::cacheDirectoryEntries($dir);
+            }
+            $inside_version = $inside_version || $version_directory;
+
+            $cleared = true;
+            // A process may already have opened the guard even if it does not hold a lock yet.
+            $keep_directory = $lock !== null;
+            $files = [];
             foreach ($objects as $object) {
-                if ($object === '.' || $object === '..') {
+                if ($object === '.' || $object === '..' || ($lock !== null && $object === Cache::LOCK_FILE)) {
+                    continue;
+                }
+                if (!$inside_version && $object === 'custom_taints') {
+                    // An analysis can reuse the project-wide mapping as soon as any provider lock is released.
+                    $keep_directory = true;
                     continue;
                 }
 
-                $full_path = $dir . '/' . $object;
-
-                // if it was deleted in the meantime/race condition with other psalm process
-                clearstatcache(true, $full_path);
-                if (!file_exists($full_path)) {
-                    continue;
-                }
-
-                if (is_dir($full_path)) {
-                    self::removeCacheDirectory($full_path);
+                $path = $dir . '/' . $object;
+                clearstatcache(true, $path);
+                if (is_dir($path) && !is_link($path)) {
+                    if (!self::clearCacheDirectory($path, $inside_version)) {
+                        $cleared = false;
+                    }
+                    $keep_directory = $keep_directory || is_dir($path);
                 } else {
-                    $fp = fopen($full_path, 'c');
-                    if ($fp === false) {
-                        continue;
-                    }
-
-                    $max_wait_cycles = 5;
-                    $has_lock = false;
-                    while ($max_wait_cycles > 0) {
-                        if (flock($fp, LOCK_EX)) {
-                            $has_lock = true;
-                            break;
-                        }
-                        $max_wait_cycles--;
-                        usleep(50_000);
-                    }
-
-                    try {
-                        if (!$has_lock) {
-                            throw new RuntimeException('Could not acquire lock for deletion of ' . $full_path);
-                        }
-
-                        unlink($full_path);
-                        fclose($fp);
-                    } catch (RuntimeException $e) {
-                        if (is_resource($fp)) {
-                            fclose($fp);
-                        }
-                        clearstatcache(true, $full_path);
-                        if (file_exists($full_path)) {
-                            // rethrow the error with default message
-                            // it contains the reason why deletion failed
-                            throw $e;
-                        }
-                    }
+                    $files[] = $path;
                 }
             }
 
-            // may have been removed in the meantime
-            clearstatcache(true, $dir);
-            if (is_dir($dir)) {
+            if (!$cleared) {
+                return false;
+            }
+            foreach ($files as $path) {
+                error_clear_last();
                 try {
-                    rmdir($dir);
+                    if (!@unlink($path)) {
+                        throw new RuntimeException(
+                            error_get_last()['message'] ?? 'Could not delete cache file ' . $path,
+                        );
+                    }
                 } catch (RuntimeException $e) {
-                    // another Psalm process may have removed the directory or created files in it in the meantime
-                    clearstatcache(true, $dir);
-                    if (is_dir($dir) && count((array) scandir($dir, SCANDIR_SORT_NONE)) <= 2) {
+                    clearstatcache(true, $path);
+                    if (file_exists($path) || is_link($path)) {
                         throw $e;
                     }
                 }
             }
+
+            if ($keep_directory) {
+                return true;
+            }
+
+            error_clear_last();
+            try {
+                if (!@rmdir($dir)) {
+                    throw new RuntimeException(
+                        error_get_last()['message'] ?? 'Could not delete cache directory ' . $dir,
+                    );
+                }
+            } catch (RuntimeException $e) {
+                clearstatcache(true, $dir);
+                if (is_dir($dir)) {
+                    // Another Psalm process may have created files here in the meantime.
+                    if (count((array) scandir($dir, SCANDIR_SORT_NONE)) <= 2) {
+                        throw $e;
+                    }
+                    return false;
+                }
+            }
+
+            return true;
+        } finally {
+            if ($lock !== null) {
+                fclose($lock);
+            }
         }
+    }
+
+    /** @return list<string> */
+    private static function cacheDirectoryEntries(string $dir): array
+    {
+        $objects = scandir($dir, SCANDIR_SORT_NONE);
+        if ($objects === false) {
+            throw new UnexpectedValueException('Could not list cache directory ' . $dir);
+        }
+
+        return $objects;
     }
 
     /**

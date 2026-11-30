@@ -341,8 +341,7 @@ final class CachedStorageTest extends TestCase
             return;
         }
 
-        // Config::removeCacheDirectory() deadlocks here: it waits for an exclusive lock, which the live caches of
-        // this process hold as shared
+        // This test owns the entire directory. Config::removeCacheDirectory() would skip its live cache.
         /** @var iterable<SplFileInfo> $entries */
         $entries = new RecursiveIteratorIterator(
             new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
