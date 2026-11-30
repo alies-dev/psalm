@@ -21,6 +21,7 @@ use Psalm\Internal\RuntimeCaches;
 use Psalm\IssueBuffer;
 use Psalm\Tests\TestCase;
 use Psalm\Tests\TestConfig;
+use Symfony\Component\Filesystem\Filesystem;
 
 use function array_diff;
 use function array_diff_assoc;
@@ -81,12 +82,11 @@ final class AnalysisPhpVersionCacheTest extends TestCase
     #[Override]
     public static function tearDownAfterClass(): void
     {
-        // the analyzer of the last run and the runtime caches keep its caches, which hold the locks
-        // removeCacheDirectory() waits for
+        // Release the analyzer's file handles before deleting the test cache.
         RuntimeCaches::clearAll();
         new ProjectAnalyzer(new TestConfig(), new Providers(new FakeFileProvider()));
         gc_collect_cycles();
-        Config::removeCacheDirectory(self::$cache_root);
+        (new Filesystem())->remove(self::$cache_root);
 
         parent::tearDownAfterClass();
     }
@@ -236,7 +236,7 @@ final class AnalysisPhpVersionCacheTest extends TestCase
         $cache->saveItem('key', '8.2', 'hash');
         $cache->setAnalysisPhpVersion(7_04_00);
         $cache->saveItem('key', '7.4', 'hash');
-        // the run is over: its lock no longer keeps --consolidate-cache waiting
+        // Release the writer's lock so consolidation does not skip that generation.
         unset($cache);
 
         (new Cache($config, 'test'))->consolidate();

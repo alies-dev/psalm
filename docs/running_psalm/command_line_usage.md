@@ -115,12 +115,18 @@ vendor/bin/psalm --php-version=7.4  # writes the entries for 7.4, reads none of 
 vendor/bin/psalm --php-version=8.2  # reads the entries for 8.2 again
 ```
 
-Each version keeps its entries until `--clear-cache` deletes them.
 Without a configured PHP version Psalm analyses for the PHP that runs it, down to the patch version, so upgrading that PHP starts a new cache.
+
+### Clearing the cache
+
+`--clear-cache` removes idle cache entries for the current project.
+`--clear-global-cache` does the same for all projects in the global cache.
+Both commands skip generations in use without waiting. They keep small lock files and the directories that contain them.
+Run the command again after other Psalm processes finish to clear any skipped entries.
 
 ### Consolidating the cache
 
-`--consolidate-cache` merges the cache entries of the project into an index and a data file per cache, without analysing anything.
+`--consolidate-cache` merges idle cache entries into an index and a data file per generation, without analysing anything.
 On a build server this means saving and restoring a handful of files instead of tens of thousands.
 
 ```bash
@@ -131,7 +137,8 @@ vendor/bin/psalm --consolidate-cache  # no analysis: merges them into an index a
 ```
 
 A run reads the index of a consolidated cache and then only the entries it needs.
-`--consolidate-cache` consolidates the entries of every PHP version analysed with the current configuration, so it needs no `--php-version`.
+`--consolidate-cache` checks every PHP version analysed with the current configuration, so it needs no `--php-version`.
+It skips generations in use without waiting.
 A changed `psalm.xml` starts a new cache, which a later consolidation doesn't merge with the one before.
 Entries written by later runs are stored as separate files again, so consolidate after the last run before saving the cache.
 With `ext-zstd` the consolidated cache is compressed with a dictionary made from its entries, which makes it about a third smaller than the separate entries.

@@ -988,7 +988,7 @@ final class Psalm
 
         if ($cache_directory) {
             Config::removeCacheDirectory($cache_directory);
-            echo 'Global cache directory deleted' . PHP_EOL;
+            echo 'Cleared idle global cache entries' . PHP_EOL;
         }
 
         exit;
@@ -1001,7 +1001,7 @@ final class Psalm
         if ($cache_directory !== null) {
             Config::removeCacheDirectory($cache_directory);
         }
-        echo 'Cache directory deleted' . PHP_EOL;
+        echo 'Cleared idle cache entries' . PHP_EOL;
         exit;
     }
 
@@ -1017,7 +1017,7 @@ final class Psalm
             (new ClassLikeStorageCacheProvider($config, $lock))->consolidate();
             (new FileReferenceCacheProvider($config, $lock))->consolidate();
         }
-        echo 'Cache consolidated' . PHP_EOL;
+        echo 'Consolidated idle cache generations with new entries' . PHP_EOL;
         exit;
     }
 
@@ -1499,15 +1499,14 @@ final class Psalm
 
         Caching:
             --consolidate-cache
-                Consolidates all cache files that Psalm uses for this specific project into a single file,
-                for quicker runs when doing whole project scans.  
+                Consolidates idle cache generations for this project for quicker whole project scans.
                 Make sure to consolidate the cache again after running Psalm before saving the cache via CI.
 
             --clear-cache
-                Clears all cache files that Psalm uses for this specific project
+                Clears idle cache entries for this project. Keeps generation lock files.
 
             --clear-global-cache
-                Clears all cache files that Psalm uses for all projects
+                Clears idle cache entries for all projects. Keeps generation lock files.
 
             --no-cache
                 Runs Psalm without using cache
