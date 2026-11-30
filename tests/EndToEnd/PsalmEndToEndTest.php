@@ -12,11 +12,16 @@ use Symfony\Component\Process\Process;
 use function array_column;
 use function assert;
 use function basename;
+use function clearstatcache;
+use function count;
 use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
+use function filemtime;
+use function glob;
 use function json_decode;
 use function mkdir;
+use function preg_grep;
 use function preg_replace;
 use function realpath;
 use function sort;
@@ -25,6 +30,7 @@ use function str_replace;
 use function substr_count;
 use function sys_get_temp_dir;
 use function tempnam;
+use function touch;
 use function unlink;
 use function var_export;
 
@@ -508,6 +514,339 @@ final class PsalmEndToEndTest extends PsalmEndToEndTestCase
         $result = $this->runPsalm(['--no-progress'], self::$tmpDir, true);
 
         $this->assertSame(0, substr_count($result['STDOUT'], 'ParseError'));
+    }
+
+    public function testCachedScanUsesCurrentCliPlugin(): void
+    {
+        $this->writeScanPluginCacheProject();
+        $args = ['--plugin=src/ScanCachePlugin.php'];
+        $this->assertSame(['MismatchingDocblockReturnType'], $this->scanPluginCacheIssues($args));
+        $this->assertSame('reused', $this->contractScanStorage($args));
+
+        $off = $this->scanPluginCacheIssues(['--no-cache']);
+        $this->assertSame(['InvalidReturnStatement', 'InvalidReturnType'], $off);
+        $this->assertSame($off, $this->scanPluginCacheIssues());
+    }
+
+    /** @param list<string> $args */
+    #[DataProvider('provideScanPluginSources')]
+    public function testCachedScanUsesPluginContentsRatherThanMtime(string $plugin_xml, array $args): void
+    {
+        $this->writeScanPluginCacheProject($plugin_xml);
+        $path = self::$tmpDir . '/src/ScanCachePlugin.php';
+        $mtime = 1_700_000_000;
+        $this->assertTrue(touch($path, $mtime));
+        $this->assertSame(['MismatchingDocblockReturnType'], $this->scanPluginCacheIssues($args));
+
+        $this->writeScanCachePlugin('ScanCachePlugin', 'getString');
+        $this->assertTrue(touch($path, $mtime));
+        clearstatcache(true, $path);
+        $this->assertSame($mtime, filemtime($path));
+
+        $cold = $this->scanPluginCacheIssues([...$args, '--no-cache']);
+        $this->assertSame(['InvalidReturnStatement', 'InvalidReturnType'], $cold);
+        $this->assertSame($cold, $this->scanPluginCacheIssues($args));
+    }
+
+    /**
+     * @return iterable<string, array{string, list<string>}>
+     * @psalm-pure
+     */
+    public static function provideScanPluginSources(): iterable
+    {
+        yield 'cli' => ['', ['--plugin=src/ScanCachePlugin.php']];
+        yield 'xml_path' => ['<plugins><plugin filename="src/ScanCachePlugin.php"/></plugins>', []];
+        yield 'xml_class' => [
+            '<plugins><pluginClass class="Acme\SampleProject\ScanCachePlugin">'
+                . '<enableScanHook>true</enableScanHook></pluginClass></plugins>',
+            [],
+        ];
+    }
+
+    public function testBareConsolidationConsolidatesEveryPluginActivationWithoutLoadingPlugins(): void
+    {
+        $this->writeScanPluginCacheProject(
+            '<plugins><pluginClass class="Acme\SampleProject\ConsolidationGuardPlugin"/></plugins>',
+        );
+        file_put_contents(self::$tmpDir . '/src/ConsolidationGuardPlugin.php', <<<'PHP'
+            <?php
+            namespace Acme\SampleProject;
+
+            if (file_exists(__DIR__ . '/forbid-plugin-load')) {
+                throw new \RuntimeException('Consolidation loaded a plugin');
+            }
+
+            final class ConsolidationGuardPlugin implements \Psalm\Plugin\PluginInterface {}
+            PHP);
+        $this->writeScanCachePlugin('OtherScanCachePlugin', 'getString');
+        $this->assertSame(
+            ['MismatchingDocblockReturnType'],
+            $this->scanPluginCacheIssues(['--plugin=src/ScanCachePlugin.php']),
+        );
+        $this->assertSame(
+            ['InvalidReturnStatement', 'InvalidReturnType'],
+            $this->scanPluginCacheIssues(['--plugin=src/OtherScanCachePlugin.php']),
+        );
+
+        $this->assertTrue(touch(self::$tmpDir . '/src/forbid-plugin-load'));
+        $result = $this->runPsalmInTheProject(['--consolidate-cache']);
+        $this->assertSame(0, $result->getExitCode(), $result->getOutput() . $result->getErrorOutput());
+        foreach (['php-parser', 'classlike_cache', 'file_cache', 'file_reference'] as $subdir) {
+            $versions = self::$tmpDir . '/cache/*/' . $subdir . '/*/*/*/';
+            $indexes = glob($versions . 'consolidated');
+            $entries = glob($versions . '*');
+            $this->assertNotFalse($indexes);
+            $this->assertNotFalse($entries);
+            $this->assertGreaterThanOrEqual(2, count($indexes), $subdir);
+            $this->assertSame([], preg_grep('~/[0-9a-f]{32}$~', $entries), "$subdir loose");
+        }
+    }
+
+    /**
+     * The plugin requires its handler itself, so Psalm does not know the bytes the handler was loaded from: the
+     * results stay in memory
+     */
+    public function testHandlerLoadedOutsidePsalmKeepsTheResultsInMemory(): void
+    {
+        $this->writeScanPluginCacheProject(
+            '<plugins><pluginClass class="Acme\SampleProject\ScanCacheEntryPoint"/></plugins>',
+        );
+        file_put_contents(self::$tmpDir . '/src/ScanCacheEntryPoint.php', <<<'PHP'
+            <?php
+            namespace Acme\SampleProject;
+
+            final class ScanCacheEntryPoint implements \Psalm\Plugin\PluginEntryPointInterface
+            {
+                public function __invoke(
+                    \Psalm\PluginRegistrationSocket $registration,
+                    ?\SimpleXMLElement $config = null,
+                ): void {
+                    require_once __DIR__ . '/ScanCachePlugin.php';
+                    $registration->registerHooksFromClass(ScanCachePlugin::class);
+                }
+            }
+            PHP);
+        $this->assertSame(['MismatchingDocblockReturnType'], $this->scanPluginCacheIssues());
+        $this->assertSame('cold', $this->contractScanStorage([]));
+
+        $this->writeScanCachePlugin('ScanCachePlugin', 'getString');
+        $this->assertSame(['InvalidReturnStatement', 'InvalidReturnType'], $this->scanPluginCacheIssues());
+    }
+
+    public function testCachedScanUsesContentsOfInheritedHandlerMethod(): void
+    {
+        $this->writeScanPluginCacheProject(
+            '<plugins><pluginClass class="Acme\SampleProject\InheritedScanHandler">'
+                . '<enableScanHook>true</enableScanHook></pluginClass></plugins>',
+        );
+        $write_base = function (string $return_type_factory): void {
+            $this->writeScanCachePlugin('InheritedScanBase', $return_type_factory);
+            $path = self::$tmpDir . '/src/InheritedScanBase.php';
+            $php = (string) file_get_contents($path);
+            file_put_contents($path, str_replace(['final class', 'self::class'], ['class', 'static::class'], $php));
+        };
+        $write_base('getInt');
+        file_put_contents(
+            self::$tmpDir . '/src/InheritedScanHandler.php',
+            "<?php\nnamespace Acme\\SampleProject;\n\nfinal class InheritedScanHandler extends InheritedScanBase {}\n",
+        );
+        $this->assertSame(['MismatchingDocblockReturnType'], $this->scanPluginCacheIssues());
+        $this->assertSame('reused', $this->contractScanStorage([]));
+
+        // the file of the registered class is unchanged
+        $write_base('getString');
+        $cold = $this->scanPluginCacheIssues(['--no-cache']);
+        $this->assertSame(['InvalidReturnStatement', 'InvalidReturnType'], $cold);
+        $this->assertSame($cold, $this->scanPluginCacheIssues());
+    }
+
+    public function testCachedScanUsesContentsOfHandlerTheAutoloaderRegisters(): void
+    {
+        $this->writeScanPluginCacheProject();
+        $config = (string) file_get_contents(self::$tmpDir . '/psalm.xml');
+        file_put_contents(
+            self::$tmpDir . '/psalm.xml',
+            str_replace('cacheDirectory="cache"', 'autoloader="src/autoload.php" cacheDirectory="cache"', $config),
+        );
+        file_put_contents(self::$tmpDir . '/src/autoload.php', <<<'PHP'
+            <?php
+            require_once __DIR__ . '/ScanCachePlugin.php';
+            \Psalm\Config::getInstance()->eventDispatcher->registerClass(\Acme\SampleProject\ScanCachePlugin::class);
+            PHP);
+        $this->assertSame(['MismatchingDocblockReturnType'], $this->scanPluginCacheIssues());
+
+        $this->writeScanCachePlugin('ScanCachePlugin', 'getString');
+        $cold = $this->scanPluginCacheIssues(['--no-cache']);
+        $this->assertSame(['InvalidReturnStatement', 'InvalidReturnType'], $cold);
+        $this->assertSame($cold, $this->scanPluginCacheIssues());
+    }
+
+    /** A plugin that rewrites its own file runs the code it was loaded from, which is what its results depend on */
+    public function testLoadedPluginCannotPublishResultsUnderItsEditedSources(): void
+    {
+        $this->writeScanPluginCacheProject(
+            '<plugins><pluginClass class="Acme\SampleProject\ScanCachePlugin">'
+                . '<enableScanHook>true</enableScanHook></pluginClass></plugins>',
+        );
+        $path = self::$tmpDir . '/src/ScanCachePlugin.php';
+        $original = file_get_contents($path);
+        $this->assertNotFalse($original);
+        file_put_contents($path . '.replacement', str_replace('getInt', 'getString', $original));
+        $constructor = <<<'PHP'
+                public function __construct()
+                {
+                    file_put_contents(__FILE__, file_get_contents(__FILE__ . '.replacement'));
+                }
+
+            PHP;
+        file_put_contents(
+            $path,
+            str_replace('    public function __invoke(', $constructor . '    public function __invoke(', $original),
+        );
+        $this->assertSame(['MismatchingDocblockReturnType'], $this->scanPluginCacheIssues());
+
+        $cold = $this->scanPluginCacheIssues(['--no-cache']);
+        $this->assertSame(['InvalidReturnStatement', 'InvalidReturnType'], $cold);
+        $this->assertSame($cold, $this->scanPluginCacheIssues());
+    }
+
+    /** Full and path runs visit the preloaded stubs, then initialize the plugins, then run the configured autoloader */
+    public function testConfiguredAutoloaderRunsAfterThePlugins(): void
+    {
+        $this->writeScanPluginCacheProject('<plugins><pluginClass class="Acme\SampleProject\OrderPlugin"/></plugins>');
+        $config = (string) file_get_contents(self::$tmpDir . '/psalm.xml');
+        file_put_contents(self::$tmpDir . '/psalm.xml', str_replace(
+            ['cacheDirectory="cache"', '</psalm>'],
+            [
+                'autoloader="src/autoload.php" cacheDirectory="cache"',
+                '<stubs><file name="src/Preloaded.phpstub" preloadClasses="true"/></stubs></psalm>',
+            ],
+            $config,
+        ));
+        file_put_contents(self::$tmpDir . '/src/Preloaded.phpstub', "<?php\nclass PreloadedStub {}\n");
+        file_put_contents(self::$tmpDir . '/src/OrderPlugin.php', <<<'PHP'
+            <?php
+            namespace Acme\SampleProject;
+
+            final class OrderPlugin implements \Psalm\Plugin\PluginEntryPointInterface
+            {
+                public function __invoke(
+                    \Psalm\PluginRegistrationSocket $registration,
+                    ?\SimpleXMLElement $config = null,
+                ): void {
+                    $stubs = $registration->codebase->classlike_storage_provider->has('PreloadedStub') ? 'stubs ' : '';
+                    file_put_contents(__DIR__ . '/order.log', $stubs . 'plugins ', FILE_APPEND);
+                }
+            }
+            PHP);
+        file_put_contents(
+            self::$tmpDir . '/src/autoload.php',
+            "<?php\nfile_put_contents(__DIR__ . '/order.log', 'autoloader ', FILE_APPEND);\n",
+        );
+
+        $this->scanPluginCacheIssues();
+        $this->scanPluginCacheIssues(['src/Consumer.php']);
+
+        $this->assertSame(
+            'stubs plugins autoloader stubs plugins autoloader ',
+            file_get_contents(self::$tmpDir . '/src/order.log'),
+        );
+    }
+
+    private function writeScanPluginCacheProject(string $plugin_xml = ''): void
+    {
+        unlink(self::$tmpDir . '/src/FileWithErrors.php');
+        file_put_contents(
+            self::$tmpDir . '/src/Contract.php',
+            '<?php interface Contract { public function value(): string; }',
+        );
+        file_put_contents(
+            self::$tmpDir . '/src/Consumer.php',
+            '<?php function consume(Contract $contract): int { return $contract->value(); }',
+        );
+        file_put_contents(self::$tmpDir . '/psalm.xml', <<<XML
+            <psalm xmlns="https://getpsalm.org/schema/config"
+                cacheDirectory="cache" errorLevel="1" findUnusedCode="false" runTaintAnalysis="false">
+                <projectFiles>
+                    <file name="src/Contract.php"/>
+                    <file name="src/Consumer.php"/>
+                </projectFiles>
+                {$plugin_xml}
+            </psalm>
+            XML);
+        $this->writeScanCachePlugin('ScanCachePlugin', 'getInt');
+    }
+
+    private function writeScanCachePlugin(string $class, string $return_type_factory): void
+    {
+        $php = <<<'PHP'
+            <?php
+            namespace Acme\SampleProject;
+
+            use Psalm\Plugin\EventHandler\AfterClassLikeVisitInterface;
+            use Psalm\Plugin\EventHandler\Event\AfterClassLikeVisitEvent;
+            use Psalm\Plugin\PluginEntryPointInterface;
+            use Psalm\PluginRegistrationSocket;
+            use Psalm\Type;
+            use SimpleXMLElement;
+
+            final class ScanCachePlugin implements PluginEntryPointInterface, AfterClassLikeVisitInterface
+            {
+                public function __invoke(PluginRegistrationSocket $registration, ?SimpleXMLElement $config = null): void
+                {
+                    if ((string) ($config?->enableScanHook ?? '') === 'true') {
+                        $registration->registerHooksFromClass(self::class);
+                    }
+                }
+
+                public static function afterClassLikeVisit(AfterClassLikeVisitEvent $event): void
+                {
+                    $storage = $event->getStorage();
+                    if ($storage->name === 'Contract') {
+                        $storage->methods['value']->return_type = Type::getInt();
+                    }
+                }
+            }
+            PHP;
+        file_put_contents(
+            self::$tmpDir . '/src/' . $class . '.php',
+            str_replace(['ScanCachePlugin', 'getInt'], [$class, $return_type_factory], $php),
+        );
+    }
+
+    /**
+     * @param list<string> $args
+     * @return list<string>
+     */
+    private function scanPluginCacheIssues(array $args = []): array
+    {
+        $process = $this->runPsalmInTheProject(['--threads=1', '--scan-threads=1', '--output-format=json', ...$args]);
+        $this->assertSame(2, $process->getExitCode(), $process->getOutput() . $process->getErrorOutput());
+        /** @var list<array{type: string}> $issues */
+        $issues = json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
+        $types = array_column($issues, 'type');
+        sort($types);
+        return $types;
+    }
+
+    /**
+     * Runs Psalm, and returns how it scanned src/Contract.php: `reused` from the cache, or `cold`
+     *
+     * @param list<string> $args
+     */
+    private function contractScanStorage(array $args): ?string
+    {
+        $profile_path = self::$tmpDir . '/src/profile.json';
+        $this->scanPluginCacheIssues([...$args, '--debug-performance=' . $profile_path]);
+        /** @var array{files: list<array{op: string, path: string, storage?: string}>} $profile */
+        $profile = json_decode((string) file_get_contents($profile_path), true, 512, JSON_THROW_ON_ERROR);
+        foreach ($profile['files'] as $record) {
+            if ($record['op'] === 'scan' && $record['path'] === 'src/Contract.php') {
+                return $record['storage'] ?? null;
+            }
+        }
+
+        return null;
     }
 
     public function testTruncatedEllipsisInDocblockReportsInvalidDocblock(): void

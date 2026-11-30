@@ -7,10 +7,10 @@ namespace Psalm\Internal\Provider;
 use Psalm\Config;
 use Psalm\Internal\Cache;
 use Psalm\Internal\CacheMode;
+use Psalm\Internal\PluginActivation;
 use Psalm\Storage\ClassLikeStorage;
 use UnexpectedValueException;
 
-use function array_merge;
 use function dirname;
 use function file_exists;
 use function filemtime;
@@ -41,10 +41,6 @@ final class ClassLikeStorageCacheProvider
             $storage_dir . 'EnumCaseStorage.php',
         ];
 
-        if ($config->eventDispatcher->hasAfterClassLikeVisitHandlers()) {
-            $dependent_files = array_merge($dependent_files, $config->plugin_paths);
-        }
-        
         $dependencies = [$composerLock];
 
         foreach ($dependent_files as $dependent_file_path) {
@@ -63,8 +59,10 @@ final class ClassLikeStorageCacheProvider
         $this->cache->consolidate();
     }
 
-    public function setAnalysisPhpVersion(int $analysis_php_version_id): void
+    /** Makes the cache read and write the entries of the analysed PHP version and of the plugins of the analysis */
+    public function setScope(int $analysis_php_version_id, PluginActivation $activation): void
     {
+        $this->cache->activate($activation);
         $this->cache->setAnalysisPhpVersion($analysis_php_version_id);
     }
 

@@ -8,6 +8,7 @@ use Override;
 use PhpParser\Error;
 use PhpParser\Node\Stmt;
 use Psalm\Internal\Analyzer\ProjectAnalyzer;
+use Psalm\Internal\PluginActivation;
 use Psalm\Internal\Provider\ParserCacheProvider;
 
 use function serialize;
@@ -29,12 +30,13 @@ final class FakeParserCacheProvider extends ParserCacheProvider
     }
 
     /**
-     * The statements are kept by the analysed PHP version already (see getKey())
+     * The statements are kept by the analysed PHP version already (see getKey()), and only those of stub files are
+     * kept, which no plugin changes
      *
      * @psalm-capabilities read-props
      */
     #[Override]
-    public function setAnalysisPhpVersion(int $analysis_php_version_id): void
+    public function setScope(int $analysis_php_version_id, PluginActivation $activation): void
     {
     }
 

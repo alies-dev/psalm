@@ -43,6 +43,7 @@ use Psalm\Internal\GzipSerializer;
 use Psalm\Internal\IncludeCollector;
 use Psalm\Internal\Lz4Serializer;
 use Psalm\Internal\Perf;
+use Psalm\Internal\PluginActivation;
 use Psalm\Internal\Provider\AddRemoveTaints\HtmlFunctionTainter;
 use Psalm\Internal\Provider\AddRemoveTaints\JsonFunctionTainter;
 use Psalm\Internal\Scanner\FileScanner;
@@ -86,6 +87,7 @@ use function array_merge;
 use function array_pad;
 use function array_pop;
 use function array_shift;
+use function array_slice;
 use function array_values;
 use function assert;
 use function basename;
@@ -106,10 +108,12 @@ use function function_exists;
 use function get_debug_type;
 use function get_defined_constants;
 use function get_defined_functions;
+use function get_included_files;
 use function getcwd;
 use function getenv;
 use function glob;
 use function hash;
+use function hash_file;
 use function implode;
 use function in_array;
 use function interface_exists;
@@ -122,6 +126,7 @@ use function is_resource;
 use function is_string;
 use function is_writable;
 use function json_decode;
+use function ksort;
 use function libxml_clear_errors;
 use function libxml_get_errors;
 use function libxml_use_internal_errors;
@@ -137,8 +142,11 @@ use function reset;
 use function rmdir;
 use function rtrim;
 use function scandir;
+use function serialize;
 use function simplexml_import_dom;
 use function sort;
+use function spl_autoload_register;
+use function spl_autoload_unregister;
 use function str_contains;
 use function str_ends_with;
 use function str_replace;
@@ -552,6 +560,12 @@ final class Config
      * @var array<array{class:string,config:?SimpleXMLElement}>
      */
     private array $plugin_classes = [];
+
+    /** @var list<string> the plugin classes initializePlugins() invoked, in order */
+    private array $initialized_plugin_classes = [];
+
+    /** @var array<string, string> the xxh128 of the bytes each file of plugin code was included from, by path */
+    private static array $plugin_sources = [];
 
     public bool $allow_internal_named_arg_calls = true;
 
@@ -2059,6 +2073,145 @@ final class Config
     }
 
     /**
+     * The plugins and hooks of the analysis, which the results in the caches depend on: the plugin classes
+     * initializePlugins() invoked, the hook classes and the classes of the file types, with the bytes of their code.
+     * The results stay in memory when the bytes some of that code was loaded from are not known.
+     *
+     * @internal
+     */
+    public function getPluginActivation(): PluginActivation
+    {
+        $identity = [];
+        $trusted = true;
+        foreach ([
+            $this->initialized_plugin_classes,
+            ...$this->eventDispatcher->getHookClasses(),
+            $this->filetype_scanners,
+            $this->filetype_analyzers,
+        ] as $kind => $classes) {
+            foreach ($classes as $key => $class) {
+                $sources = self::getLoadedSources($class);
+                $trusted = $trusted && $sources !== null;
+                if ($sources !== []) {
+                    $identity[] = [$kind, $key, $class, $sources];
+                }
+            }
+        }
+
+        if ($identity === []) {
+            return PluginActivation::none();
+        }
+
+        return $trusted
+            ? PluginActivation::trusted(serialize($identity))
+            : PluginActivation::memory(serialize($identity));
+    }
+
+    /**
+     * The xxh128 of the bytes of the file of a loaded class and of the files of its methods (those it inherits or
+     * takes from traits included), by file. Psalm's own code is left out. Null when the class is not loaded, or
+     * when the bytes some of these files were included from are not known.
+     *
+     * @return array<string, string>|null
+     */
+    private static function getLoadedSources(string $class): ?array
+    {
+        if (!class_exists($class, false)) {
+            return null;
+        }
+
+        $reflection = new ReflectionClass($class);
+        $files = [$reflection->getFileName()];
+        foreach ($reflection->getMethods() as $method) {
+            if (!$method->isInternal()) {
+                $files[] = $method->getFileName();
+            }
+        }
+
+        $sources = [];
+        foreach ($files as $file) {
+            if ($file === false) {
+                return null;
+            }
+            if (!str_starts_with($file, __DIR__ . DIRECTORY_SEPARATOR)) {
+                $file = self::resolvePath($file);
+                $source = self::$plugin_sources[$file] ?? null;
+                if ($source === null) {
+                    return null;
+                }
+                $sources[$file] = $source;
+            }
+        }
+        ksort($sources);
+
+        return $sources;
+    }
+
+    /**
+     * Runs code that loads plugin code: it requires $required, or loads classes through Composer. The bytes of each
+     * of these files are hashed before it is included, and kept if it was included while the code ran and still has
+     * them afterwards. The bytes of a file included otherwise, or before, are not known.
+     *
+     * @template T
+     * @param Closure(): T $run
+     * @return T
+     */
+    private function runPluginCode(Closure $run, ?string $required = null): mixed
+    {
+        $hashes = [];
+        if ($required !== null) {
+            self::hashBeforeInclude($required, $hashes);
+        }
+        $observe = function (string $class) use (&$hashes): void {
+            foreach ($this->autoloaders as $autoloader) {
+                // APCu shares what findFile() finds, and findFile() remembers a class it doesn't find, which an
+                // autoloader before it may yet create: a copy finds the file without changing what Composer loads
+                if ($autoloader->getApcuPrefix() !== null) {
+                    return;
+                }
+                $path = (clone $autoloader)->findFile($class);
+                if ($path !== false) {
+                    self::hashBeforeInclude($path, $hashes);
+                    return;
+                }
+            }
+        };
+        $included_before = count(get_included_files());
+        spl_autoload_register($observe, true, true);
+        try {
+            return $run();
+        } finally {
+            spl_autoload_unregister($observe);
+            // an included path is not always the real one: Composer's have `..` in them, and symlinks stay
+            foreach (array_slice(get_included_files(), $included_before) as $path) {
+                $path = self::resolvePath($path);
+                $hash = $hashes[$path] ?? null;
+                if ($hash !== null && @hash_file('xxh128', $path) === $hash) {
+                    self::$plugin_sources[$path] ??= $hash;
+                }
+            }
+        }
+    }
+
+    /** @param array<string, string> $hashes */
+    private static function hashBeforeInclude(string $path, array &$hashes): void
+    {
+        $path = self::resolvePath($path);
+        if (!isset($hashes[$path]) && !isset(self::$plugin_sources[$path])) {
+            $hash = @hash_file('xxh128', $path);
+            if ($hash !== false) {
+                $hashes[$path] = $hash;
+            }
+        }
+    }
+
+    /** @internal */
+    public function requirePluginFile(string $path): void
+    {
+        $this->runPluginCode(static fn() => self::requirePath($path), $path);
+    }
+
+    /**
      * The names the startup output shows for the enabled plugins:
      * - `psalm/phpunit` for a class a Composer package declares (see stripPluginAffixes());
      * - `MyPlugin` for any other class, `Acme\Foo\Plugin` when its short name is `Plugin`;
@@ -2138,7 +2291,7 @@ final class Config
                 continue;
             }
             try {
-                $plugin->processFileExtensions($socket, $pluginConfig);
+                $this->runPluginCode(static fn() => $plugin->processFileExtensions($socket, $pluginConfig));
             } catch (Throwable $t) {
                 throw new ConfigException(
                     'Failed to process plugin file extensions ' . $pluginClassName,
@@ -2213,9 +2366,22 @@ final class Config
     }
 
     /**
-     * Initialises all the plugins (done once the config is fully loaded)
+     * Initialises all the plugins (done once the config is fully loaded). The hooks registered by plugins in a
+     * previous call are replaced, and the caches then hold the results of these plugins.
      */
     public function initializePlugins(ProjectAnalyzer $project_analyzer): void
+    {
+        $this->initialized_plugin_classes = [];
+        $this->eventDispatcher->startPluginRegistration();
+        try {
+            $this->registerPlugins($project_analyzer);
+        } finally {
+            $this->eventDispatcher->endPluginRegistration();
+        }
+        $project_analyzer->bindPluginActivation();
+    }
+
+    private function registerPlugins(ProjectAnalyzer $project_analyzer): void
     {
         $codebase = $project_analyzer->getCodebase();
 
@@ -2234,7 +2400,8 @@ final class Config
 
             try {
                 $perf_start = Perf\Collector::$enabled ? Perf\Collector::nowNs() : 0;
-                $plugin($socket, $plugin_config);
+                $this->runPluginCode(static fn() => $plugin($socket, $plugin_config));
+                $this->initialized_plugin_classes[] = $plugin_class_name;
 
                 if ($perf_start !== 0) {
                     Perf\Collector::pluginInit($plugin_class_name, $perf_start);
@@ -2257,7 +2424,7 @@ final class Config
                 FileScanner::class,
             );
 
-            self::requirePath($path);
+            $this->requirePluginFile($path);
 
             $this->filetype_scanners[$extension] = $fq_class_name;
         }
@@ -2269,7 +2436,7 @@ final class Config
                 FileAnalyzer::class,
             );
 
-            self::requirePath($path);
+            $this->requirePluginFile($path);
 
             $this->filetype_analyzers[$extension] = $fq_class_name;
         }
@@ -2278,7 +2445,7 @@ final class Config
             try {
                 $perf_start = Perf\Collector::$enabled ? Perf\Collector::nowNs() : 0;
                 $plugin = new FileBasedPluginAdapter($path, $this, $codebase);
-                $plugin($socket);
+                $this->runPluginCode(static fn() => $plugin($socket));
 
                 if ($perf_start !== 0) {
                     $declared = array_values(ClassLikeAnalyzer::getClassesForFile(
@@ -2315,9 +2482,9 @@ final class Config
                     'Loading plugin ' . $pluginClassName . ' via require' . PHP_EOL,
                 );
 
-                self::requirePath($pluginclas_class_path);
+                $this->requirePluginFile($pluginclas_class_path);
             } else {
-                if (!class_exists($pluginClassName)) {
+                if (!$this->runPluginCode(static fn(): bool => class_exists($pluginClassName))) {
                     throw new UnexpectedValueException(
                         $pluginClassName . ' is not a known class:'
                         . ' is the Composer package that provides it installed?',
@@ -2327,7 +2494,9 @@ final class Config
             if (!is_a($pluginClassName, PluginInterface::class, true)) {
                 throw new UnexpectedValueException($pluginClassName . ' is not a PluginInterface implementation');
             }
-            $this->plugins[$pluginClassName] = new $pluginClassName;
+            $this->plugins[$pluginClassName] = $this->runPluginCode(
+                static fn(): PluginInterface => new $pluginClassName,
+            );
             $projectAnalyzer->progress->debug('Loaded plugin ' . $pluginClassName . PHP_EOL);
             return $this->plugins[$pluginClassName];
         } catch (Throwable $e) {

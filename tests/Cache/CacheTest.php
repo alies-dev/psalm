@@ -143,10 +143,12 @@ final class CacheTest extends TestCase
         return new ParserCacheProvider($this->newConfig(), '');
     }
 
-    /** The directory of the cache: <cache directory>/<subdir>/<config hash>/<analysed PHP version> */
+    /**
+     * The directory of the cache: <cache directory>/<subdir>/<config hash>/<plugin activation>/<analysed PHP version>
+     */
     private function entryDirectory(): string
     {
-        $paths = glob($this->cache_directory . '/*/*/*', GLOB_ONLYDIR);
+        $paths = glob($this->cache_directory . '/*/*/*/*', GLOB_ONLYDIR);
 
         self::assertNotFalse($paths);
         self::assertCount(1, $paths);
