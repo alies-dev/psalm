@@ -6,6 +6,7 @@ namespace Psalm\Internal\Provider;
 
 use Psalm\Config;
 use Psalm\Internal\CacheMode;
+use Psalm\Internal\PluginActivation;
 
 use function file_exists;
 use function file_get_contents;
@@ -31,9 +32,18 @@ class ProjectCacheProvider
 
     private CacheMode $mode = CacheMode::Persistent;
 
+    /** Whether the results of the analysis may outlive the process: not when they are kept in memory */
+    private bool $persists_results = true;
+
     public function __construct(CacheMode $mode = CacheMode::Persistent)
     {
         $this->mode = $mode;
+    }
+
+    /** @psalm-external-mutation-free */
+    public function setPluginActivation(PluginActivation $activation): void
+    {
+        $this->persists_results = $activation->digest !== null;
     }
 
     /**
@@ -83,7 +93,7 @@ class ProjectCacheProvider
      */
     public function saveCustomTaints(array $data): void
     {
-        if ($this->mode !== CacheMode::Persistent) {
+        if ($this->mode !== CacheMode::Persistent || !$this->persists_results) {
             return;
         }
 
@@ -108,7 +118,7 @@ class ProjectCacheProvider
 
     public function processSuccessfulRun(float $start_time, string $psalm_version): void
     {
-        if ($this->mode !== CacheMode::Persistent) {
+        if ($this->mode !== CacheMode::Persistent || !$this->persists_results) {
             return;
         }
 

@@ -17,6 +17,7 @@ use Psalm\Internal\FileManipulation\FileManipulationBuffer;
 use Psalm\Internal\LanguageServer\LanguageServer;
 use Psalm\Internal\MethodIdentifier;
 use Psalm\Internal\Perf;
+use Psalm\Internal\PluginActivation;
 use Psalm\Internal\Provider\ClassLikeStorageProvider;
 use Psalm\Internal\Provider\FileProvider;
 use Psalm\Internal\Provider\FileReferenceProvider;
@@ -56,7 +57,9 @@ use Psalm\Report\ReportOptions;
 use Psalm\Type;
 use ReflectionProperty;
 use UnexpectedValueException;
+use WeakReference;
 
+use function array_column;
 use function array_combine;
 use function array_diff;
 use function array_fill_keys;
@@ -68,6 +71,7 @@ use function array_merge;
 use function array_shift;
 use function array_unique;
 use function array_values;
+use function bin2hex;
 use function count;
 use function dirname;
 use function end;
@@ -82,6 +86,7 @@ use function microtime;
 use function mkdir;
 use function number_format;
 use function preg_match;
+use function random_bytes;
 use function rename;
 use function str_ends_with;
 use function str_starts_with;
@@ -209,6 +214,12 @@ final class ProjectAnalyzer
 
     private const PHP_SUPPORTED_VERSIONS_REGEX = '^(5\.[456]|7\.[01234]|8\.[0123456])(\..*)?$';
 
+    /** The activation the last initializePlugins() bound, while the caches hold its results */
+    private ?PluginActivation $initialized_activation = null;
+
+    /** @var array<array-key, string> the plugins of the config that initializePlugins() initialized */
+    private array $initialized_plugins = [];
+
     /**
      * @param array<ReportOptions> $generated_report_options
      */
@@ -262,6 +273,9 @@ final class ProjectAnalyzer
         $this->codebase->registerConfigTaints();
 
         $this->config->processPluginFileExtensions($this);
+        // the plugins are registered later, if at all: until then the caches keep the results in memory of the
+        // analysis before, which may have had the same plugins
+        $this->bindPluginActivation(true);
 
         if ($this->config::INIT_PROJECT_FILES_NOW) {
             $this->initExtraFiles();
@@ -496,12 +510,25 @@ final class ProjectAnalyzer
             || $this->codebase->find_unused_code !== null
             || $this->codebase->collect_locations;
 
+        $this->codebase->diff_methods = $is_diff;
+
+        // The cached references and file contents a diff compares against are those of the registered hooks: a diff
+        // can be decided first only with the plugins this analyzer registered already. A configured autoloader can
+        // register more, so with one the run is a full one.
+        $diff = $is_diff && $this->config->autoloader === null;
+        $plugins_initialized = $diff && $this->hasInitializedPlugins();
+        if (!$plugins_initialized) {
+            $this->initializePlugins();
+        }
+        if (!$diff) {
+            Perf\Collector::step('autoload');
+            $this->visitAutoloadFiles();
+        }
+
         Perf\Collector::step('reference_cache.load');
         $reference_cache = $this->file_reference_provider->loadReferenceCache(true);
 
-        $this->codebase->diff_methods = $is_diff;
-
-        if ($is_diff
+        if ($diff
             && $reference_cache
             && $this->project_cache_provider
             && $this->project_cache_provider->canDiffFiles()
@@ -516,12 +543,13 @@ final class ProjectAnalyzer
             || $deleted_files === null
             || count($diff_files) > 200
         ) {
-            Perf\Collector::step('stubs.preloaded');
-            $this->config->visitPreloadedStubFiles($this->codebase, $this->progress);
-            Perf\Collector::step('plugins.init');
-            $this->config->initializePlugins($this);
-            Perf\Collector::step('autoload');
-            $this->visitAutoloadFiles();
+            if ($diff) {
+                if ($plugins_initialized) {
+                    $this->initializePlugins();
+                }
+                Perf\Collector::step('autoload');
+                $this->visitAutoloadFiles();
+            }
 
             $this->codebase->scanner->addFilesToShallowScan($this->extra_files);
             $this->codebase->scanner->addFilesToDeepScan($project_files);
@@ -544,8 +572,9 @@ final class ProjectAnalyzer
                 $file_list = array_diff($file_list, $deleted_files);
 
                 if ($file_list) {
-                    $this->config->visitPreloadedStubFiles($this->codebase, $this->progress);
-                    $this->config->initializePlugins($this);
+                    if ($plugins_initialized) {
+                        $this->initializePlugins();
+                    }
                     $this->visitAutoloadFiles();
 
                     $this->checkDiffFilesWithConfig($this->config, $file_list);
@@ -955,10 +984,8 @@ final class ProjectAnalyzer
         $diff_files = [];
 
         foreach ($this->initProjectFiles() as $file_path) {
-            if ($this->parser_cache_provider->hasChanged(
-                $file_path,
-                $this->file_provider->getContents($file_path),
-            )) {
+            // a file without the contents of the previous run in the cache is changed for all the diff can tell
+            if ($this->parser_cache_provider->getHash($file_path) !== $this->file_provider->getContents($file_path)) {
                 $diff_files[] = $file_path;
             }
         }
@@ -1023,11 +1050,7 @@ final class ProjectAnalyzer
         }
         $this->initExtraFiles();
 
-        Perf\Collector::step('stubs.preloaded');
-        $this->config->visitPreloadedStubFiles($this->codebase, $this->progress);
-
-        Perf\Collector::step('plugins.init');
-        $this->config->initializePlugins($this);
+        $this->initializePlugins();
 
         Perf\Collector::step('autoload');
         $this->visitAutoloadFiles();
@@ -1104,6 +1127,70 @@ final class ProjectAnalyzer
         if ($this->project_cache_provider) {
             $this->project_cache_provider->saveCustomTaints($this->codebase->exportCustomTaints());
         }
+    }
+
+    /**
+     * Makes the caches hold the results of the plugins and hooks registered now. A class registered other than by
+     * initializePlugins() makes them keep the results that follow apart, in memory, until the next call.
+     *
+     * @internal
+     */
+    public function bindPluginActivation(bool $provisional = false): void
+    {
+        $bound = $this->config->getPluginActivation();
+        if ($provisional) {
+            $bound = $bound->asProvisional();
+        }
+        $this->providers->activate($bound);
+        if (!$provisional) {
+            $this->initialized_activation = $bound;
+            $this->initialized_plugins = $this->getConfiguredPlugins();
+        }
+        // not the providers themselves: a config that outlives the analyzer must not keep its caches and their locks
+        $providers = WeakReference::create($this->providers);
+        $this->config->eventDispatcher->onLateRegistration(static function () use ($providers, &$bound): void {
+            $target = $providers->get();
+            if ($target !== null && $target->getPluginActivation() === $bound) {
+                $bound = PluginActivation::memory('late ' . bin2hex(random_bytes(8)));
+                $target->activate($bound);
+            }
+        });
+    }
+
+    /**
+     * Scans the preloaded stubs and initializes the plugins. The scan comes before the plugins are registered: the
+     * caches keep what it produces apart from the results of the analysis, and drop it once the plugins are
+     * registered.
+     */
+    private function initializePlugins(): void
+    {
+        Perf\Collector::step('stubs.preloaded');
+        $this->providers->activate(PluginActivation::scratch());
+        $this->config->visitPreloadedStubFiles($this->codebase, $this->progress);
+
+        Perf\Collector::step('plugins.init');
+        $this->config->initializePlugins($this);
+    }
+
+    /**
+     * Whether the caches hold the results of the plugins that this analyzer initialized for the config as it is
+     *
+     * @psalm-capabilities read-props
+     */
+    private function hasInitializedPlugins(): bool
+    {
+        return $this->initialized_activation !== null
+            && $this->providers->getPluginActivation() === $this->initialized_activation
+            && $this->initialized_plugins === $this->getConfiguredPlugins();
+    }
+
+    /**
+     * @return array<array-key, string>
+     * @psalm-mutation-free
+     */
+    private function getConfiguredPlugins(): array
+    {
+        return [...array_column($this->config->getPluginClasses(), 'class'), ...$this->config->plugin_paths];
     }
 
     public function getConfig(): Config

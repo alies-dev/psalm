@@ -45,8 +45,7 @@ final class FileBasedPluginAdapter implements PluginEntryPointInterface
     {
         $fq_class_name = $this->getPluginClassForPath($this->path);
 
-        /** @psalm-suppress UnresolvableInclude */
-        require_once($this->path);
+        $this->config->requirePluginFile($this->path);
 
         assert(class_exists($fq_class_name));
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Psalm\Internal;
 
+use Closure;
 use Psalm\Internal\Crash\CrashContext;
 use Psalm\Plugin\EventHandler\AddCallTaintsInterface;
 use Psalm\Plugin\EventHandler\AddTaintsInterface;
@@ -49,6 +50,7 @@ use Psalm\Plugin\EventHandler\StringInterpreterInterface;
 use Psalm\Type\Atomic\TLiteralString;
 use Throwable;
 
+use function array_values;
 use function count;
 use function is_bool;
 use function is_subclass_of;
@@ -58,6 +60,17 @@ use function is_subclass_of;
  */
 final class EventDispatcher
 {
+    /** @var list<class-string> the classes registerClass() was given, in order */
+    private array $registered = [];
+
+    /** @var array<string, int> how many times registering the plugins registered each class */
+    private array $plugin_registrations = [];
+
+    private bool $registering_plugins = false;
+
+    /** @var (Closure(): void)|null */
+    private ?Closure $late_registration_listener = null;
+
     /**
      * Static methods to be called after method checks have completed
      *
@@ -222,10 +235,14 @@ final class EventDispatcher
 
     /**
      * @param class-string $class
-     * @psalm-external-mutation-free
      */
     public function registerClass(string $class): void
     {
+        $this->registered[] = $class;
+        if ($this->registering_plugins) {
+            $this->plugin_registrations[$class] = ($this->plugin_registrations[$class] ?? 0) + 1;
+        }
+
         if (is_subclass_of($class, AfterMethodCallAnalysisInterface::class)) {
             $this->after_method_checks[] = $class;
         }
@@ -313,6 +330,125 @@ final class EventDispatcher
         if (is_subclass_of($class, ClassFilePathProviderInterface::class)) {
             $this->file_path_provider_interface[] = $class;
         }
+
+        if (!$this->registering_plugins && $this->late_registration_listener !== null) {
+            ($this->late_registration_listener)();
+        }
+    }
+
+    /**
+     * Calls the listener when a class is registered other than by registering the plugins
+     *
+     * @param Closure(): void $listener
+     * @psalm-external-mutation-free
+     */
+    public function onLateRegistration(Closure $listener): void
+    {
+        $this->late_registration_listener = $listener;
+    }
+
+    /**
+     * The classes registerClass() was given, then the classes of each kind of hook, which callers can also add to
+     * directly
+     *
+     * @return list<list<class-string>>
+     * @psalm-mutation-free
+     */
+    public function getHookClasses(): array
+    {
+        return [
+            $this->registered,
+            $this->after_method_checks,
+            $this->after_function_checks,
+            $this->after_every_function_checks,
+            $this->before_expression_checks,
+            $this->after_expression_checks,
+            $this->before_statement_checks,
+            $this->after_statement_checks,
+            $this->string_interpreters,
+            $this->after_classlike_exists_checks,
+            $this->after_classlike_checks,
+            $this->after_visit_classlikes,
+            $this->after_codebase_populated,
+            $this->before_add_issue,
+            $this->after_analysis,
+            $this->after_file_checks,
+            $this->before_file_checks,
+            $this->after_functionlike_checks,
+            $this->add_taints_checks,
+            $this->remove_taints_checks,
+            $this->add_call_taints_checks,
+            $this->remove_call_taints_checks,
+            $this->file_path_provider_interface,
+        ];
+    }
+
+    /**
+     * Starts registering the plugins: the classes the previous registration of the plugins added are removed, and
+     * every other hook stays
+     *
+     * @psalm-external-mutation-free
+     */
+    public function startPluginRegistration(): void
+    {
+        $remove = $this->plugin_registrations;
+        $this->plugin_registrations = [];
+        $this->registering_plugins = true;
+        if ($remove === []) {
+            return;
+        }
+
+        $this->registered = self::withoutLast($this->registered, $remove);
+        $this->after_method_checks = self::withoutLast($this->after_method_checks, $remove);
+        $this->after_function_checks = self::withoutLast($this->after_function_checks, $remove);
+        $this->after_every_function_checks = self::withoutLast($this->after_every_function_checks, $remove);
+        $this->before_expression_checks = self::withoutLast($this->before_expression_checks, $remove);
+        $this->after_expression_checks = self::withoutLast($this->after_expression_checks, $remove);
+        $this->before_statement_checks = self::withoutLast($this->before_statement_checks, $remove);
+        $this->after_statement_checks = self::withoutLast($this->after_statement_checks, $remove);
+        $this->string_interpreters = self::withoutLast($this->string_interpreters, $remove);
+        $this->after_classlike_exists_checks = self::withoutLast($this->after_classlike_exists_checks, $remove);
+        $this->after_classlike_checks = self::withoutLast($this->after_classlike_checks, $remove);
+        $this->after_visit_classlikes = self::withoutLast($this->after_visit_classlikes, $remove);
+        $this->after_codebase_populated = self::withoutLast($this->after_codebase_populated, $remove);
+        $this->before_add_issue = self::withoutLast($this->before_add_issue, $remove);
+        $this->after_analysis = self::withoutLast($this->after_analysis, $remove);
+        $this->after_file_checks = self::withoutLast($this->after_file_checks, $remove);
+        $this->before_file_checks = self::withoutLast($this->before_file_checks, $remove);
+        $this->after_functionlike_checks = self::withoutLast($this->after_functionlike_checks, $remove);
+        $this->add_taints_checks = self::withoutLast($this->add_taints_checks, $remove);
+        $this->remove_taints_checks = self::withoutLast($this->remove_taints_checks, $remove);
+        $this->add_call_taints_checks = self::withoutLast($this->add_call_taints_checks, $remove);
+        $this->remove_call_taints_checks = self::withoutLast($this->remove_call_taints_checks, $remove);
+        $this->file_path_provider_interface = self::withoutLast($this->file_path_provider_interface, $remove);
+    }
+
+    /** @psalm-external-mutation-free */
+    public function endPluginRegistration(): void
+    {
+        $this->registering_plugins = false;
+    }
+
+    /**
+     * The classes without the last occurrences of each class to remove, as many as there are to remove
+     *
+     * @template T of string
+     * @param list<T> $classes
+     * @param array<string, int> $remove
+     * @return list<T>
+     * @psalm-pure
+     */
+    private static function withoutLast(array $classes, array $remove): array
+    {
+        for ($i = count($classes) - 1; $i >= 0; --$i) {
+            $class = $classes[$i];
+            if (($remove[$class] ?? 0) > 0) {
+                --$remove[$class];
+                unset($classes[$i]);
+            }
+        }
+
+        return array_values($classes);
     }
 
     /**
@@ -543,14 +679,6 @@ final class EventDispatcher
         }
 
         return null;
-    }
-
-    /**
-     * @psalm-mutation-free
-     */
-    public function hasAfterClassLikeVisitHandlers(): bool
-    {
-        return count($this->after_visit_classlikes) > 0;
     }
 
     public function dispatchAfterClassLikeVisit(AfterClassLikeVisitEvent $event): void

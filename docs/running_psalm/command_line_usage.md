@@ -117,6 +117,16 @@ vendor/bin/psalm --php-version=8.2  # reads the entries for 8.2 again
 
 Without a configured PHP version Psalm analyses for the PHP that runs it, down to the patch version, so upgrading that PHP starts a new cache.
 
+The entries also depend on the enabled plugins and on the code of their hooks, so adding, removing or editing a plugin doesn't reuse what another plugin set produced:
+
+```bash
+vendor/bin/psalm --plugin=MyPlugin.php  # writes the entries for MyPlugin.php as it is now
+vendor/bin/psalm                        # reads none of them
+```
+
+Psalm records the code of a plugin while it loads it, through its `psalm.xml` or `--plugin` entry or through the Composer autoloader.
+If a plugin loads a hook class some other way (for example with `require_once`), Psalm keeps the results of that run in memory and doesn't write them to the cache.
+
 ### Clearing the cache
 
 `--clear-cache` removes idle cache entries for the current project.
@@ -137,7 +147,7 @@ vendor/bin/psalm --consolidate-cache  # no analysis: merges them into an index a
 ```
 
 A run reads the index of a consolidated cache and then only the entries it needs.
-`--consolidate-cache` checks every PHP version analysed with the current configuration, so it needs no `--php-version`.
+`--consolidate-cache` consolidates the entries of every PHP version and plugin set analysed with the current configuration, without loading any plugin, so it needs no `--php-version`.
 It skips generations in use without waiting.
 A changed `psalm.xml` starts a new cache, which a later consolidation doesn't merge with the one before.
 Entries written by later runs are stored as separate files again, so consolidate after the last run before saving the cache.

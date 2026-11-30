@@ -8,6 +8,7 @@ use PhpParser;
 use Psalm\Config;
 use Psalm\Internal\Cache;
 use Psalm\Internal\CacheMode;
+use Psalm\Internal\PluginActivation;
 
 use function array_map;
 use function filemtime;
@@ -43,8 +44,10 @@ final class ParserCacheProvider
         $this->stmtCache->consolidate();
     }
 
-    public function setAnalysisPhpVersion(int $analysis_php_version_id): void
+    /** Makes the cache read and write the entries of the analysed PHP version and of the plugins of the analysis */
+    public function setScope(int $analysis_php_version_id, PluginActivation $activation): void
     {
+        $this->stmtCache->activate($activation);
         $this->stmtCache->setAnalysisPhpVersion($analysis_php_version_id);
     }
 

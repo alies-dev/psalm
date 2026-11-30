@@ -1,0 +1,75 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Internal;
+
+use function hash;
+
+/**
+ * The plugins and hooks an analysis runs with, which the results in its caches depend on (see
+ * Config::getPluginActivation())
+ *
+ * @internal
+ * @psalm-immutable
+ */
+final class PluginActivation
+{
+    /**
+     * @param string $key tells the results in memory apart
+     * @param ?string $digest the directory of the results on disk, 32 hexadecimal digits; null when they stay in memory
+     * @param bool $provisional whether the plugins are yet to be registered: the caches set the results in memory of
+     *     the activation before aside, and take them back if the plugins turn out to be the same
+     */
+    private function __construct(
+        public readonly string $key,
+        public readonly ?string $digest,
+        public readonly bool $provisional = false,
+    ) {
+    }
+
+    /** @psalm-pure */
+    public static function none(): self
+    {
+        $digest = hash('xxh128', '');
+
+        return new self($digest, $digest);
+    }
+
+    /** @psalm-pure */
+    public static function trusted(string $identity): self
+    {
+        $digest = hash('xxh128', $identity);
+
+        return new self($digest, $digest);
+    }
+
+    /**
+     * The bytes some plugin code was loaded from are not known. A class keeps the code it was loaded with for the
+     * rest of the process, so the results stay in memory, and the analyses of the process with the same classes
+     * share them.
+     *
+     * @psalm-pure
+     */
+    public static function memory(string $identity): self
+    {
+        return new self(hash('xxh128', "memory\0" . $identity), null);
+    }
+
+    /**
+     * For the scans before the plugins are registered whose results must not be taken for those of the analysis:
+     * the caches keep them in memory, apart from any other
+     *
+     * @psalm-pure
+     */
+    public static function scratch(): self
+    {
+        return new self('scratch', null, true);
+    }
+
+    /** @psalm-mutation-free */
+    public function asProvisional(): self
+    {
+        return new self($this->key, $this->digest, true);
+    }
+}

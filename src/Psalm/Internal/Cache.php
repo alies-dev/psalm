@@ -90,7 +90,7 @@ final class Cache
     public const LOCK_FILE = 'lock';
 
     /** Changing the format of the records, of the consolidated files or of the directories requires changing this. */
-    private const LAYOUT_VERSION = '4';
+    private const LAYOUT_VERSION = '5';
     private const RECORD_PREFIX_LENGTH = 28;
     private const CONSOLIDATED_INDEX = 'consolidated';
     private const TEMP_SUFFIX = '.tmp';
@@ -99,8 +99,13 @@ final class Cache
     /** The dictionary is built again when the records are this many times what it was built for */
     private const DICTIONARY_REBUILD_FACTOR = 4;
 
-    /** <subdir>/<identity>/, which has a directory for each analysed PHP version; null in memory */
-    private readonly ?string $versions_dir;
+    /** <subdir>/<identity>/, which has a directory for each plugin activation; null in memory */
+    private readonly ?string $identity_dir;
+
+    private PluginActivation $activation;
+
+    /** The directory of the activation, which has a directory for each analysed PHP version; null in memory */
+    private ?string $versions_dir = null;
 
     /** The directory of the analysed PHP version's entries; null until open() makes it */
     private ?string $dir = null;
@@ -123,6 +128,13 @@ final class Cache
     private array $cache_by_version = [];
 
     /**
+     * The key of the activation that a provisional one followed, its analysed PHP version and its in-memory entries
+     *
+     * @var array{string, int, array<string, list{string, T}>, array<int, array<string, list{string, T}>>}|null
+     */
+    private ?array $set_aside = null;
+
+    /**
      * Records of the consolidated data file in file order: key => [hash, offset, length]. A numeric key is an int.
      *
      * @var array<array-key, array{string, int, int}>
@@ -141,8 +153,6 @@ final class Cache
 
     private readonly bool $arrayCache;
 
-    private readonly bool $persistent;
-
     private readonly bool $read_only;
 
     public function __construct(
@@ -154,10 +164,10 @@ final class Cache
         $this->serializer = $config->getCacheSerializer();
         $this->consolidated_serializer = $this->serializer;
         $this->arrayCache = $config->array_cache;
-        $this->persistent = $mode !== CacheMode::Memory;
         $this->read_only = $mode === CacheMode::ReadOnly;
-        if (!$this->persistent) {
-            $this->versions_dir = null;
+        $this->activation = PluginActivation::none();
+        if ($mode === CacheMode::Memory) {
+            $this->identity_dir = null;
             return;
         }
 
@@ -172,8 +182,47 @@ final class Cache
         hash_update($hash, "\0");
         hash_update($hash, self::LAYOUT_VERSION);
 
-        $this->versions_dir = $mode->getDirectory($config) . DIRECTORY_SEPARATOR . $subdir . DIRECTORY_SEPARATOR
+        $this->identity_dir = $mode->getDirectory($config) . DIRECTORY_SEPARATOR . $subdir . DIRECTORY_SEPARATOR
             . hash_final($hash) . DIRECTORY_SEPARATOR;
+        $this->versions_dir = $this->identity_dir . $this->activation->digest . DIRECTORY_SEPARATOR;
+    }
+
+    /**
+     * Makes the cache read and write the entries of the plugins and hooks of the analysis. The entries of another
+     * activation are not used, including those in memory. A provisional activation sets the entries in memory of the
+     * activation before it aside, which the activation that ends it takes back if it has the same key.
+     */
+    public function activate(PluginActivation $activation): void
+    {
+        if ($activation->provisional && !$this->activation->provisional) {
+            $this->set_aside = [
+                $this->activation->key,
+                $this->analysis_php_version_id,
+                $this->cache,
+                $this->cache_by_version,
+            ];
+        }
+
+        if ($activation->key !== $this->activation->key) {
+            $this->close();
+            if (!$activation->provisional && $this->set_aside !== null && $this->set_aside[0] === $activation->key) {
+                [, $version_id, $cache, $this->cache_by_version] = $this->set_aside;
+                $this->cache_by_version[$version_id] = $cache;
+                $this->cache = $this->cache_by_version[$this->analysis_php_version_id] ?? [];
+                unset($this->cache_by_version[$this->analysis_php_version_id]);
+            } else {
+                $this->cache = [];
+                $this->cache_by_version = [];
+            }
+            $this->versions_dir = $this->identity_dir === null || $activation->digest === null
+                ? null
+                : $this->identity_dir . $activation->digest . DIRECTORY_SEPARATOR;
+        }
+
+        if (!$activation->provisional) {
+            $this->set_aside = null;
+        }
+        $this->activation = $activation;
     }
 
     /**
@@ -198,13 +247,12 @@ final class Cache
             return;
         }
 
-        if (!$this->persistent || $this->read_only) {
+        if ($this->versions_dir === null || $this->read_only) {
             $this->cache_by_version[$this->analysis_php_version_id] = $this->cache;
             $this->cache = $this->cache_by_version[$analysis_php_version_id] ?? [];
             unset($this->cache_by_version[$analysis_php_version_id]);
         }
         $this->analysis_php_version_id = $analysis_php_version_id;
-
         $this->close();
     }
 
@@ -213,7 +261,7 @@ final class Cache
         // Another process can clear the generation once we release its guard.
         if ($this->read_only) {
             $this->read_only_disk_cache = [];
-        } elseif ($this->persistent) {
+        } elseif ($this->versions_dir !== null) {
             $this->cache = [];
         }
 
@@ -303,55 +351,57 @@ final class Cache
     /**
      * Moves every entry into a single data file, so that the cache is a handful of files rather than
      * one per entry, and so that a process only reads the entries it asks for. With zstd the records of the data
-     * file are compressed with a dictionary, which the index holds. It consolidates every analysed PHP version of
-     * the cache, whichever version this process analyses for. A version that got no entry since its last
-     * consolidation is left as it is.
+     * file are compressed with a dictionary, which the index holds. It consolidates every plugin activation and
+     * analysed PHP version on disk, without loading any plugin. A version with no new entries is left as it is.
      */
     public function consolidate(): void
     {
-        if (!$this->persistent || $this->read_only) {
-            return;
-        }
-
-        assert($this->versions_dir !== null);
-        if (!is_dir($this->versions_dir)) {
+        if ($this->identity_dir === null || $this->read_only || !is_dir($this->identity_dir)) {
             return;
         }
 
         $this->close();
-        foreach (new DirectoryIterator($this->versions_dir) as $f) {
-            if (!ctype_digit($f->getFilename()) || $f->isLink() || !$f->isDir()) {
+        foreach (new DirectoryIterator($this->identity_dir) as $activation) {
+            $name = $activation->getFilename();
+            if (strlen($name) !== 32 || !ctype_xdigit($name) || $activation->isLink() || !$activation->isDir()) {
                 continue;
             }
 
-            $dir = $f->getPathname() . DIRECTORY_SEPARATOR;
-            $lock_path = $dir . self::LOCK_FILE;
-            if (is_link($lock_path)) {
-                throw new RuntimeException('Cache lock is a symbolic link ' . $lock_path);
-            }
-            error_clear_last();
-            $lock = @fopen($lock_path, 'c');
-            if ($lock === false) {
-                $reason = error_get_last()['message'] ?? null;
-                throw new RuntimeException(
-                    'Could not open cache lock ' . $lock_path . ($reason === null ? '' : ': ' . $reason),
-                );
-            }
+            // not glob(), which would read wildcards in the path of the cache directory
+            foreach (new DirectoryIterator($activation->getPathname()) as $f) {
+                if (!ctype_digit($f->getFilename()) || $f->isLink() || !$f->isDir()) {
+                    continue;
+                }
 
-            try {
-                if (!flock($lock, LOCK_EX | LOCK_NB, $would_block)) {
-                    if ($would_block === 1) {
-                        continue;
+                $dir = $f->getPathname() . DIRECTORY_SEPARATOR;
+                $lock_path = $dir . self::LOCK_FILE;
+                if (is_link($lock_path)) {
+                    throw new RuntimeException('Cache lock is a symbolic link ' . $lock_path);
+                }
+                error_clear_last();
+                $lock = @fopen($lock_path, 'c');
+                if ($lock === false) {
+                    $reason = error_get_last()['message'] ?? null;
+                    throw new RuntimeException(
+                        'Could not open cache lock ' . $lock_path . ($reason === null ? '' : ': ' . $reason),
+                    );
+                }
+
+                try {
+                    if (!flock($lock, LOCK_EX | LOCK_NB, $would_block)) {
+                        if ($would_block === 1) {
+                            continue;
+                        }
+                        throw new RuntimeException('Could not acquire cache lock ' . $lock_path);
                     }
-                    throw new RuntimeException('Could not acquire cache lock ' . $lock_path);
+                    if (self::hasNewFiles($dir)) {
+                        $this->readIndex($dir);
+                        $this->consolidateVersion($dir);
+                    }
+                } finally {
+                    $this->close();
+                    fclose($lock);
                 }
-                if (self::hasNewFiles($dir)) {
-                    $this->readIndex($dir);
-                    $this->consolidateVersion($dir);
-                }
-            } finally {
-                $this->close();
-                fclose($lock);
             }
         }
     }
@@ -562,7 +612,7 @@ final class Cache
             return $cached_hash;
         }
 
-        if (!$this->persistent) {
+        if ($this->versions_dir === null) {
             return null;
         }
 
@@ -626,7 +676,7 @@ final class Cache
             return true;
         }
 
-        if (!$this->persistent) {
+        if ($this->versions_dir === null) {
             return false;
         }
 
@@ -643,7 +693,7 @@ final class Cache
             return $combined[1];
         }
 
-        if (!$this->persistent) {
+        if ($this->versions_dir === null) {
             return null;
         }
 
@@ -686,7 +736,7 @@ final class Cache
      */
     public function forgetItem(string $key): void
     {
-        if ($this->persistent) {
+        if ($this->versions_dir !== null) {
             $this->open();
         }
         unset($this->cache[$key], $this->read_only_disk_cache[$key], $this->consolidated[$key]);
@@ -706,7 +756,7 @@ final class Cache
     /** @param T $item */
     public function saveItem(string $key, array|object|string $item, ?string $hash = null): void
     {
-        $dir = $this->persistent ? $this->open() : null;
+        $dir = $this->versions_dir !== null ? $this->open() : null;
         // Assume all threads will store the same contents.
         // If the assumption is wrong, it will get fixed on the next run.
         if ($hash === null) {
@@ -730,7 +780,7 @@ final class Cache
         if ($this->read_only) {
             unset($this->read_only_disk_cache[$key]);
         }
-        if (!$this->persistent || $this->read_only || $this->arrayCache) {
+        if ($dir === null || $this->read_only || $this->arrayCache) {
             $this->cache[$key] = [$hash, $item];
         }
     }

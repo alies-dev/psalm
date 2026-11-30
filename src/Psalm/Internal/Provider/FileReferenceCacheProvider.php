@@ -9,6 +9,7 @@ use Psalm\Internal\Cache;
 use Psalm\Internal\CacheMode;
 use Psalm\Internal\Codebase\Analyzer;
 use Psalm\Internal\Codebase\MutationLevelResolver;
+use Psalm\Internal\PluginActivation;
 
 /**
  * Used to determine which files reference other files, necessary for using the --diff
@@ -43,8 +44,10 @@ final class FileReferenceCacheProvider
         $this->cache->consolidate();
     }
 
-    public function setAnalysisPhpVersion(int $analysis_php_version_id): void
+    /** Makes the cache read and write the entries of the analysed PHP version and of the plugins of the analysis */
+    public function setScope(int $analysis_php_version_id, PluginActivation $activation): void
     {
+        $this->cache->activate($activation);
         $this->cache->setAnalysisPhpVersion($analysis_php_version_id);
     }
 

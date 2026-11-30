@@ -10,6 +10,9 @@ use Psalm\Internal\Analyzer\ProjectAnalyzer;
 use Psalm\Internal\Cache;
 use Psalm\Internal\CacheMode;
 use Psalm\Internal\IncludeCollector;
+use Psalm\Internal\PluginActivation;
+use Psalm\Internal\Provider\AddRemoveTaints\HtmlFunctionTainter;
+use Psalm\Internal\Provider\AddRemoveTaints\JsonFunctionTainter;
 use Psalm\Internal\Provider\ClassLikeStorageCacheProvider;
 use Psalm\Internal\Provider\FakeFileProvider;
 use Psalm\Internal\Provider\FileReferenceCacheProvider;
@@ -19,6 +22,7 @@ use Psalm\Internal\Provider\ProjectCacheProvider;
 use Psalm\Internal\Provider\Providers;
 use Psalm\Internal\RuntimeCaches;
 use Psalm\IssueBuffer;
+use Psalm\Tests\Config\Plugin\ReportabilityExpandingHook;
 use Psalm\Tests\TestCase;
 use Psalm\Tests\TestConfig;
 use Symfony\Component\Filesystem\Filesystem;
@@ -30,10 +34,15 @@ use function array_keys;
 use function array_map;
 use function array_values;
 use function basename;
+use function dirname;
+use function file_put_contents;
 use function gc_collect_cycles;
+use function glob;
 use function hash;
 use function ksort;
 use function microtime;
+use function mkdir;
+use function realpath;
 use function scandir;
 use function sort;
 use function str_starts_with;
@@ -152,11 +161,11 @@ final class AnalysisPhpVersionCacheTest extends TestCase
 
         $m_path = $config->base_dir . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'M.php';
         $other_process = new ParserCacheProvider($config, '');
-        $other_process->setAnalysisPhpVersion(7_04_00);
+        $other_process->setScope(7_04_00, PluginActivation::none());
         $statements = $other_process->loadStatementsFromCache($m_path, self::FILES['M.php']);
         self::assertNotNull($statements);
         self::assertCount(1, $statements[1], 'the parse error of 7.4');
-        $other_process->setAnalysisPhpVersion(8_02_00);
+        $other_process->setScope(8_02_00, PluginActivation::none());
         $statements = $other_process->loadStatementsFromCache($m_path, self::FILES['M.php']);
         self::assertNotNull($statements);
         self::assertSame([], $statements[1]);
@@ -203,6 +212,161 @@ final class AnalysisPhpVersionCacheTest extends TestCase
 
         self::assertSame([], $this->analyzeDiff($config, '8.2'));
         self::assertTrue(ProjectAnalyzer::getInstance()->getCodebase()->diff_run);
+    }
+
+    /**
+     * A run with a plugin must not move the file contents a diff without it compares against, nor the references
+     * that diff reports the unchanged files from
+     */
+    public function testDiffUsesTheFileContentsOfItsPluginActivation(): void
+    {
+        $before = ['S.php' => '<?php function s(): int { return 1; }'];
+        $after = ['S.php' => '<?php function s(): int { return "changed"; }'];
+
+        $config = $this->newConfig();
+        for ($run = 0; $run < 2; ++$run) {
+            $providers = $this->newProviders($config, CacheMode::Persistent, $before);
+            self::assertSame([], $this->analyze($config, $providers, '8.2', true));
+        }
+        self::assertTrue(ProjectAnalyzer::getInstance()->getCodebase()->diff_run);
+
+        $plugin_config = $this->newConfig();
+        $plugin_config->addPluginClass(CacheVariantScanPlugin::class);
+        $providers = $this->newProviders($plugin_config, CacheMode::Persistent, $after);
+        $with_plugin = $this->analyze($plugin_config, $providers, '8.2', true);
+        self::assertNotEmpty($with_plugin);
+
+        $config = $this->newConfig();
+        $providers = $this->newProviders($config, CacheMode::Persistent, $after);
+        $without_plugin = $this->analyze($config, $providers, '8.2', true);
+        self::assertTrue(ProjectAnalyzer::getInstance()->getCodebase()->diff_run);
+        self::assertSame($with_plugin, $without_plugin);
+    }
+
+    /** The preloaded stubs are scanned before the diff compares the project files, which can be one of them */
+    public function testDiffSeesTheChangeOfAPreloadedStubOfTheProject(): void
+    {
+        $before = ['S.php' => '<?php function s(): int { return 1; }'];
+        $after = ['S.php' => '<?php function s(): int { return "changed"; }'];
+        $base_dir = $this->cache_directory . DIRECTORY_SEPARATOR . 'project';
+        $s_path = $base_dir . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'S.php';
+        self::assertTrue(mkdir(dirname($s_path), 0777, true));
+        self::assertNotFalse(file_put_contents($s_path, $before['S.php']));
+        $base_dir = realpath($base_dir);
+        self::assertNotFalse($base_dir);
+        $stub = '<stubs><file name="src/S.php" preloadClasses="true"/></stubs>';
+
+        $config = $this->newConfig($base_dir, $stub);
+        for ($run = 0; $run < 2; ++$run) {
+            $providers = $this->newProviders($config, CacheMode::Persistent, $before);
+            self::assertSame([], $this->analyze($config, $providers, '8.2', true));
+        }
+        self::assertTrue(ProjectAnalyzer::getInstance()->getCodebase()->diff_run);
+
+        $cold_config = $this->newConfig($base_dir, $stub);
+        $cold = $this->analyze($cold_config, $this->newProviders($cold_config, CacheMode::Memory, $after), '8.2');
+        self::assertNotEmpty($cold);
+
+        $config = $this->newConfig($base_dir, $stub);
+        $providers = $this->newProviders($config, CacheMode::Persistent, $after);
+        self::assertSame($cold, $this->analyze($config, $providers, '8.2', true));
+    }
+
+    /**
+     * Registering the plugins, Psalm's own hooks among them, keeps the contents in memory that a diff on reused
+     * providers compares against. Providers that have none treat every file as changed.
+     */
+    public function testDiffComparesAgainstTheContentsInMemoryOfReusedProviders(): void
+    {
+        $files = [
+            'S.php' => '<?php function s(): int { return 1; }',
+            'U.php' => '<?php function u(): int { return 1; }',
+        ];
+        $changed_files = ['S.php' => '<?php function s(): int { return "changed"; }'] + $files;
+        $config = $this->newConfig();
+        $src = $config->base_dir . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
+
+        $providers = $this->newProviders($config, CacheMode::Persistent, $files, CacheMode::Memory);
+        self::assertSame([], $this->analyze($config, $providers, '8.2', true));
+        $file_provider = $providers->file_provider;
+        self::assertInstanceOf(FakeFileProvider::class, $file_provider);
+        $file_provider->registerFile($src . 'S.php', $changed_files['S.php']);
+        $changed = $this->analyze($config, $providers, '8.2', true);
+        self::assertNotEmpty($changed);
+        $codebase = ProjectAnalyzer::getInstance()->getCodebase();
+        self::assertTrue($codebase->diff_run);
+        self::assertArrayNotHasKey($src . 'U.php', $codebase->scanner->getScannedFiles());
+
+        $providers = $this->newProviders($config, CacheMode::Persistent, $changed_files, CacheMode::Memory);
+        self::assertSame($changed, $this->analyze($config, $providers, '8.2', true));
+    }
+
+    /** A caller's hooks stay when the plugins are initialized again, and the hooks of the plugins are not doubled */
+    public function testInitializingThePluginsAgainKeepsTheHooksOfCallers(): void
+    {
+        $config = $this->newConfig();
+        $config->addPluginClass(CacheVariantScanPlugin::class);
+        $project_analyzer = new ProjectAnalyzer($config, $this->newProviders($config, CacheMode::Memory));
+        $config->eventDispatcher->after_codebase_populated[] = ReportabilityExpandingHook::class;
+
+        $config->initializePlugins($project_analyzer);
+        $config->initializePlugins($project_analyzer);
+
+        self::assertSame([ReportabilityExpandingHook::class], $config->eventDispatcher->after_codebase_populated);
+        self::assertSame(
+            [CacheVariantScanPlugin::class, HtmlFunctionTainter::class, JsonFunctionTainter::class],
+            $config->eventDispatcher->getHookClasses()[0],
+        );
+    }
+
+    /**
+     * Providers built for one config serve the analyzer of another: the caches hold the results of the plugins of
+     * the analyzer's config, also when the caller initializes them and scans without check()
+     */
+    public function testReusedProvidersHoldTheResultsOfThePluginsOfANewConfig(): void
+    {
+        $contract = ['Contract.php' => '<?php interface CacheVariantContract { public function value(): string; }'];
+        $config = $this->newConfig();
+        $providers = $this->newProviders($config, CacheMode::Memory, $contract);
+        $path = $config->base_dir . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Contract.php';
+        $plugin_config = $this->newConfig();
+        $plugin_config->addPluginClass(CacheVariantScanPlugin::class);
+
+        foreach (['string' => $config, 'int' => $plugin_config] as $return_type => $analyzer_config) {
+            RuntimeCaches::clearAll();
+            $project_analyzer = new ProjectAnalyzer($analyzer_config, $providers);
+            $analyzer_config->initializePlugins($project_analyzer);
+            $codebase = $project_analyzer->getCodebase();
+            $codebase->scanner->addFilesToDeepScan([$path => $path]);
+            $codebase->scanFiles();
+
+            $storage = $codebase->classlike_storage_provider->get('CacheVariantContract');
+            self::assertSame($return_type, $storage->methods['value']->return_type?->getId());
+        }
+    }
+
+    /**
+     * Psalm did not see the bytes PHPUnit's autoloader loaded the plugin from: its results stay in memory, also
+     * without the array cache, and none is written to the cache directory
+     */
+    public function testResultsOfAPluginOfUnknownCodeStayInMemory(): void
+    {
+        $contract = ['Contract.php' => '<?php interface CacheVariantContract { public function value(): string; }'];
+        $config = $this->newConfig();
+        $config->array_cache = false;
+        $config->addPluginClass(CacheVariantScanPlugin::class);
+        $providers = $this->newProviders($config, CacheMode::Persistent, $contract);
+        $path = $config->base_dir . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Contract.php';
+
+        $this->analyze($config, $providers, null);
+
+        self::assertNull($providers->getPluginActivation()->digest);
+        $parser = $providers->parser_cache_provider;
+        self::assertNotNull($parser?->loadStatementsFromCache($path, $contract['Contract.php']));
+        self::assertSame([], glob(
+            $config->getCacheDirectory() . DIRECTORY_SEPARATOR . 'php-parser' . DIRECTORY_SEPARATOR . '*'
+                . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . hash('xxh128', $path),
+        ));
     }
 
     public function testEachPhpVersionHasItsOwnEntries(): void
@@ -279,8 +443,8 @@ final class AnalysisPhpVersionCacheTest extends TestCase
     }
 
     /**
-     * The directory of each analysed PHP version of the cache, read without glob(), which would read wildcards in
-     * the path of the cache directory
+     * The directory of each analysed PHP version of the cache, in any plugin activation, read without glob(), which
+     * would read wildcards in the path of the cache directory
      *
      * @return array<int, string>
      */
@@ -289,9 +453,12 @@ final class AnalysisPhpVersionCacheTest extends TestCase
         $identities = $config->getCacheDirectory() . DIRECTORY_SEPARATOR . $subdir;
         $directories = [];
         foreach (self::namesIn($identities) as $identity) {
-            foreach (self::namesIn($identities . DIRECTORY_SEPARATOR . $identity) as $version) {
-                $directories[(int) $version] = $identities . DIRECTORY_SEPARATOR . $identity
-                    . DIRECTORY_SEPARATOR . $version;
+            $activations = $identities . DIRECTORY_SEPARATOR . $identity;
+            foreach (self::namesIn($activations) as $activation) {
+                $versions = $activations . DIRECTORY_SEPARATOR . $activation;
+                foreach (self::namesIn($versions) as $version) {
+                    $directories[(int) $version] = $versions . DIRECTORY_SEPARATOR . $version;
+                }
             }
         }
         ksort($directories);
@@ -319,15 +486,18 @@ final class AnalysisPhpVersionCacheTest extends TestCase
         return $data_files[0];
     }
 
-    private function newConfig(): Config
-    {
+    private function newConfig(
+        string $base_dir = __DIR__ . DIRECTORY_SEPARATOR . 'test_base_dir',
+        string $xml = '',
+    ): Config {
         $config = Config::loadFromXML(
-            __DIR__ . DIRECTORY_SEPARATOR . 'test_base_dir',
+            $base_dir,
             '<?xml version="1.0"?>
                 <psalm cacheDirectory="' . $this->cache_directory . '">
                     <projectFiles>
                         <directory name="src" />
                     </projectFiles>
+                    ' . $xml . '
                 </psalm>',
         );
         $config->setIncludeCollector(new IncludeCollector());
@@ -336,8 +506,12 @@ final class AnalysisPhpVersionCacheTest extends TestCase
     }
 
     /** @param array<string, string> $files */
-    private function newProviders(Config $config, CacheMode $mode, array $files = self::FILES): Providers
-    {
+    private function newProviders(
+        Config $config,
+        CacheMode $mode,
+        array $files = self::FILES,
+        ?CacheMode $parser_mode = null,
+    ): Providers {
         $file_provider = new FakeFileProvider();
         foreach ($files as $file_name => $code) {
             $file_provider->registerFile(
@@ -348,7 +522,7 @@ final class AnalysisPhpVersionCacheTest extends TestCase
 
         return new Providers(
             $file_provider,
-            new ParserCacheProvider($config, '', $mode),
+            new ParserCacheProvider($config, '', $parser_mode ?? $mode),
             new FileStorageCacheProvider($config, '', $mode),
             new ClassLikeStorageCacheProvider($config, '', $mode),
             new FileReferenceCacheProvider($config, '', $mode),
