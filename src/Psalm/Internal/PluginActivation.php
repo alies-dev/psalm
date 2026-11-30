@@ -57,14 +57,19 @@ final class PluginActivation
     }
 
     /**
-     * For the scans before the plugins are registered whose results must not be taken for those of the analysis:
-     * the caches keep them in memory, apart from any other
+     * For the scan of the preloaded stubs, which comes before the plugins are registered: its results are kept apart
+     * from those of the analysis, whose changed files a diff run looks for, and from those of any other activation
      *
+     * @param self $hooks the activation of the hooks registered when the scan runs
      * @psalm-pure
      */
-    public static function scratch(): self
+    public static function preload(self $hooks): self
     {
-        return new self('scratch', null, true);
+        return new self(
+            "preload\0" . $hooks->key,
+            $hooks->digest === null ? null : hash('xxh128', "preload\0" . $hooks->digest),
+            true,
+        );
     }
 
     /** @psalm-mutation-free */

@@ -1159,13 +1159,12 @@ final class ProjectAnalyzer
 
     /**
      * Scans the preloaded stubs and initializes the plugins. The scan comes before the plugins are registered: the
-     * caches keep what it produces apart from the results of the analysis, and drop it once the plugins are
-     * registered.
+     * caches keep what it produces apart from the results of the analysis.
      */
     private function initializePlugins(): void
     {
         Perf\Collector::step('stubs.preloaded');
-        $this->providers->activate(PluginActivation::scratch());
+        $this->providers->activate(PluginActivation::preload($this->config->getPluginActivation()));
         $this->config->visitPreloadedStubFiles($this->codebase, $this->progress);
 
         Perf\Collector::step('plugins.init');

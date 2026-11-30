@@ -272,6 +272,29 @@ final class AnalysisPhpVersionCacheTest extends TestCase
         self::assertSame($cold, $this->analyze($config, $providers, '8.2', true));
     }
 
+    /** The statements of the preloaded stubs stay on disk for the next run, apart from those of the analysis */
+    public function testNextRunReadsThePreloadedStubsFromTheCache(): void
+    {
+        $files = ['S.php' => '<?php function s(): int { return 1; }'];
+        $base_dir = $this->cache_directory . DIRECTORY_SEPARATOR . 'project';
+        $s_path = $base_dir . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'S.php';
+        self::assertTrue(mkdir(dirname($s_path), 0777, true));
+        self::assertNotFalse(file_put_contents($s_path, $files['S.php']));
+        $base_dir = realpath($base_dir);
+        self::assertNotFalse($base_dir);
+
+        $config = $this->newConfig($base_dir, '<stubs><file name="src/S.php" preloadClasses="true"/></stubs>');
+        $providers = $this->newProviders($config, CacheMode::Persistent, $files);
+        self::assertSame([], $this->analyze($config, $providers, '8.2'));
+
+        $preload_cache = new ParserCacheProvider($config, '');
+        $preload_cache->setScope(8_02_00, PluginActivation::preload(PluginActivation::none()));
+        self::assertNotNull($preload_cache->loadStatementsFromCache(
+            $base_dir . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'S.php',
+            $files['S.php'],
+        ));
+    }
+
     /**
      * Registering the plugins, Psalm's own hooks among them, keeps the contents in memory that a diff on reused
      * providers compares against. Providers that have none treat every file as changed.
