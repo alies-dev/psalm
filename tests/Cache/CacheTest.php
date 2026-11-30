@@ -146,11 +146,12 @@ final class CacheTest extends TestCase
     }
 
     /**
-     * The directory of the cache: <cache directory>/<subdir>/<config hash>/<plugin activation>/<analysed PHP version>
+     * The directory of the cache: <cache directory>/analysis/<identity>/<plugin activation>/<analysed PHP version>/
+     * <subdir>/<dependencies hash>
      */
     private function entryDirectory(): string
     {
-        $paths = glob($this->cache_directory . '/*/*/*/*', GLOB_ONLYDIR);
+        $paths = glob($this->cache_directory . '/analysis/*/*/*/*/*', GLOB_ONLYDIR);
 
         self::assertNotFalse($paths);
         self::assertCount(1, $paths);

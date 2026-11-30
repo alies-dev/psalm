@@ -12,6 +12,7 @@ use Psalm\DocComment;
 use Psalm\Exception\DocblockParseException;
 use Psalm\Exception\IncorrectDocblockException;
 use Psalm\Internal\Analyzer\CommentAnalyzer;
+use Psalm\Internal\Codebase\InvalidTaintException;
 use Psalm\Internal\Scanner\DocblockParser;
 use Psalm\Internal\Scanner\FunctionDocblockComment;
 use Psalm\Internal\Scanner\ParsedDocblock;
@@ -20,7 +21,6 @@ use Psalm\Issue\InvalidDocblock;
 use Psalm\Storage\Capabilities;
 use Psalm\Storage\CapabilitiesParseException;
 use Psalm\Storage\TemplateVariance;
-use RuntimeException;
 
 use function array_keys;
 use function array_shift;
@@ -399,7 +399,7 @@ final class FunctionLikeDocblockParser
     ): ?int {
         try {
             return $codebase->getOrRegisterTaint($taint_type);
-        } catch (RuntimeException $e) {
+        } catch (InvalidTaintException $e) {
             $scan_issues[] = new InvalidDocblock($e->getMessage(), $code_location);
 
             return null;

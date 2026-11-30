@@ -38,6 +38,7 @@ use Psalm\Internal\Codebase\ClassLikes;
 use Psalm\Internal\Codebase\CodeUseGraph;
 use Psalm\Internal\Codebase\Functions;
 use Psalm\Internal\Codebase\InternalCallMapHandler;
+use Psalm\Internal\Codebase\InvalidTaintException;
 use Psalm\Internal\Codebase\Methods;
 use Psalm\Internal\Codebase\MixinLookup;
 use Psalm\Internal\Codebase\Populator;
@@ -54,6 +55,7 @@ use Psalm\Internal\LanguageServer\Reference;
 use Psalm\Internal\MethodIdentifier;
 use Psalm\Internal\Perf;
 use Psalm\Internal\Provider\ClassLikeStorageProvider;
+use Psalm\Internal\Provider\CustomTaintRegistry;
 use Psalm\Internal\Provider\FileProvider;
 use Psalm\Internal\Provider\FileReferenceProvider;
 use Psalm\Internal\Provider\FileStorageProvider;
@@ -89,10 +91,10 @@ use Psalm\Type\Union;
 use ReflectionProperty;
 use ReflectionType;
 use RuntimeException;
+use Throwable;
 use UnexpectedValueException;
 
 use function array_combine;
-use function array_diff_key;
 use function array_key_exists;
 use function array_pop;
 use function array_reverse;
@@ -124,11 +126,17 @@ use function substr;
 use function substr_count;
 use function uasort;
 
+use const PHP_EOL;
 use const PHP_INT_SIZE;
 use const PHP_VERSION_ID;
 
 /**
  * @api
+ * @psalm-type TaintRegistrationResult = array{
+ *     id: int,
+ *     count: int,
+ *     canonical: bool,
+ * }|array{exhausted: string, count: int}|array{error: string}
  */
 final class Codebase
 {
@@ -345,19 +353,20 @@ final class Codebase
      */
     public array $custom_taints = [];
 
+    private ?CustomTaintRegistry $taint_registry = null;
+
     /**
-     * Set (only) while scanning inside a forked worker process: the channel back to the parent, used to
-     * register new custom taints in the parent's single authoritative registry so all workers agree on the
-     * bit assigned to a given taint name. Null in the parent and when scanning single-threaded.
+     * The channel back to the parent while scanning or analyzing in a worker. New taint bits must be
+     * assigned by the parent before a worker can use them.
      *
-     * @var Channel<array{id: int|null, count: int}, string>|null
+     * @var Channel<TaintRegistrationResult, string>|null
      */
     private ?Channel $taint_registration_channel = null;
 
     /** @internal */
     public function __construct(
         public Config $config,
-        Providers $providers,
+        private readonly Providers $providers,
         ?Progress $progress = null,
     ) {
         if ($progress === null) {
@@ -418,6 +427,8 @@ final class Codebase
         );
 
         $this->loadAnalyzer();
+
+        $providers->attachCodebase($this);
     }
 
     /**
@@ -600,6 +611,126 @@ final class Codebase
     }
 
     /**
+     * Binds the custom taints to the registry of the cache generation, which then assigns the bits of new ones. The
+     * taints registered before (by psalm.xml, the preloaded stubs or the plugins) keep their bits: false, with nothing
+     * bound, if the registry gives one of them another bit or has the name of an alias.
+     *
+     * @internal
+     */
+    public function bindCustomTaintRegistry(CustomTaintRegistry $registry): bool
+    {
+        if ($this->taint_registry !== null) {
+            throw new RuntimeException('The custom taints are already bound to a registry');
+        }
+
+        $registered = $this->custom_taints;
+        ksort($registered);
+        $aliases = [];
+        foreach ($this->taint_map as $name => $id) {
+            if (!isset(TaintKind::TAINT_NAMES[$name]) && ($this->custom_taints[$id] ?? null) !== $name) {
+                $aliases[] = $name;
+            }
+        }
+
+        $map = $registry->adopt($registered, $aliases);
+        if ($map === null) {
+            $this->progress->debug(
+                'The custom taints registered before the analysis are not those of the cache: it scans without the'
+                . ' cached storages' . PHP_EOL,
+            );
+
+            return false;
+        }
+
+        $this->mergeCustomTaintSnapshot($map);
+        $this->taint_registry = $registry;
+
+        return true;
+    }
+
+    /**
+     * Names the bits that other processes registered, which entries read from the cache can hold.
+     *
+     * @internal
+     */
+    public function refreshCustomTaints(): void
+    {
+        if ($this->taint_registry !== null) {
+            $this->mergeCustomTaintSnapshot($this->taint_registry->snapshot());
+        }
+    }
+
+    /**
+     * Enters the cache generation of the scope, and binds this codebase to its registry, before workers are forked:
+     * they share both, and register their taints through this process.
+     *
+     * @internal
+     */
+    public function prepareCacheGeneration(): void
+    {
+        $this->providers->resolveGeneration(false);
+        $this->providers->admitsStorageCache($this);
+    }
+
+    /**
+     * Whether this codebase may read and write the cached file and class-like storages, whose custom taint bits must
+     * be named as its own are: not if its custom taints can't be those of the registry of the cache generation (see
+     * Providers::admitsStorageCache()).
+     *
+     * @internal
+     */
+    public function usesStorageCache(): bool
+    {
+        return $this->providers->admitsStorageCache($this);
+    }
+
+    /**
+     * @internal
+     * @psalm-mutation-free
+     */
+    public function isBoundToCustomTaintRegistry(CustomTaintRegistry $registry): bool
+    {
+        return $this->taint_registry === $registry;
+    }
+
+    /**
+     * @param array<array-key, int> $map
+     * @psalm-capabilities read-props|write-this-props|write-refs
+     */
+    private function mergeCustomTaintSnapshot(array $map): void
+    {
+        // every assignment is checked before any is taken
+        $bindings = [];
+        foreach ($map as $name => $id) {
+            $bindings[] = [(string) $name, $this->checkTaintBinding((string) $name, $id)];
+        }
+
+        foreach ($bindings as [$name, $id]) {
+            $this->taint_map[$name] = $id;
+            $this->custom_taints[$id] = $name;
+        }
+
+        $this->taint_count = max($this->taint_count, TaintKind::BUILTIN_TAINT_COUNT + count($map));
+    }
+
+    /**
+     * The bit of a canonical custom taint, checked against what this codebase already knows of the name and the bit
+     *
+     * @throws RuntimeException if the name or the bit already has another assignment
+     * @psalm-capabilities read-props
+     */
+    private function checkTaintBinding(string $name, int $id): int
+    {
+        $mapped_id = $this->taint_map[$name] ?? null;
+        $mapped_name = $this->custom_taints[$id] ?? null;
+        if (($mapped_id !== null || $mapped_name !== null) && ($mapped_id !== $id || $mapped_name !== $name)) {
+            throw new RuntimeException("Conflicting custom taint assignment for $name");
+        }
+
+        return $id;
+    }
+
+    /**
      * Used to register a taint, or to fetch the ID of an already registered taint by its alias.
      *
      * A complement, `~(kind|kind)` or `~kind`, is every taint but the kinds listed, including the custom taints and
@@ -607,7 +738,7 @@ final class Codebase
      *
      * Returns null and emits an issue if a code location is passed and there are no more taint slots.
      *
-     * @throws RuntimeException if no code location is passed and there are no more taint slots.
+     * @throws RuntimeException if no code location is passed and there are no more taint slots, or the cache fails.
      * @return ($location is null ? int : int|null)
      */
     public function getOrRegisterTaint(string $taint_type, ?CodeLocation $location = null): ?int
@@ -625,32 +756,41 @@ final class Codebase
             return $this->reportTaintRegistrationError('"none" is not a taint: it means no taint', $location);
         }
 
-        // When scanning runs in forked worker processes, register new taints in the parent's single
-        // authoritative registry so that every worker resolves a given taint name to the same bit. Workers
-        // assign bits from independent counters, so without this two brand-new taints first seen by
-        // different workers could be given the same bit -- or one taint two different bits -- silently
-        // corrupting the merged storage and the taint findings built from it.
-        if ($this->taint_registration_channel !== null) {
-            return $this->registerTaintViaParent($this->taint_registration_channel, $taint_type, $location);
-        }
-
-        if ($this->taint_count+1 === (PHP_INT_SIZE * 8)) {
-            return $this->reportTaintSlotsExhausted($location);
+        if ($this->taint_registration_channel === null && $this->taint_count + 1 === PHP_INT_SIZE * 8) {
+            return $this->reportTaintRegistrationError($this->taintSlotsExhaustedMessage(), $location);
         }
         if ($taint_type[0] === '(') {
             return $this->reportTaintRegistrationError('Conditional taints cannot be used in this context', $location);
         }
+        if ($this->taint_registration_channel !== null) {
+            return $this->registerTaintViaParent($this->taint_registration_channel, $taint_type, $location);
+        }
+
+        return $this->reserveCanonicalTaint($taint_type)
+            ?? $this->reportTaintRegistrationError($this->taintSlotsExhaustedMessage(), $location);
+    }
+
+    private function reserveCanonicalTaint(string $name): ?int
+    {
+        if ($this->taint_registry !== null && !$this->taint_registry->isReadOnly()) {
+            $reservation = $this->taint_registry->reserve($name);
+            $this->mergeCustomTaintSnapshot($reservation['map']);
+            return $reservation['bit'];
+        }
+
+        if ($this->taint_count + 1 === PHP_INT_SIZE * 8) {
+            return null;
+        }
         $id = 1 << ($this->taint_count++);
-        $this->custom_taints[$id] = $taint_type;
-        $this->taint_map[$taint_type] = $id;
+        $this->custom_taints[$id] = $name;
+        $this->taint_map[$name] = $id;
         return $id;
     }
 
     /**
-     * Set (or clear) the channel used to register taints in the parent process while scanning inside a
-     * forked worker. See {@see self::$taint_registration_channel}.
+     * Set (or clear) the channel used to register taints in the parent from a forked worker.
      *
-     * @param Channel<array{id: int|null, count: int}, string>|null $channel
+     * @param Channel<TaintRegistrationResult, string>|null $channel
      * @internal
      * @psalm-external-mutation-free
      */
@@ -660,51 +800,55 @@ final class Codebase
     }
 
     /**
-     * Handle a taint-registration request coming from a forked scanning worker (see {@see
-     * self::registerTaintViaParent()}): register the taint in this parent process's single registry and
-     * return the assigned bit together with the resulting taint count so the worker can mirror it locally.
-     * `id` is null when no taint slots remain.
+     * Answer a worker's taint request. Failures are sent as replies so the worker can fail its task instead
+     * of waiting indefinitely for the parent to acknowledge a reservation.
      *
-     * @return array{id: int|null, count: int}
+     * @return TaintRegistrationResult
      * @internal
      */
     public function registerTaintFromWorker(string $taint_type): array
     {
         try {
-            $id = $this->getOrRegisterTaint($taint_type);
-        } catch (RuntimeException) {
-            // No taint slots left (getOrRegisterTaint throws when no location is available); the worker
-            // re-emits the diagnostic against the offending code location.
-            $id = null;
-        }
+            $id = $this->taint_map[$taint_type] ?? $this->reserveCanonicalTaint($taint_type);
+            if ($id === null) {
+                return ['exhausted' => $this->taintSlotsExhaustedMessage(), 'count' => $this->taint_count];
+            }
 
-        return ['id' => $id, 'count' => $this->taint_count];
+            return [
+                'id' => $id,
+                'count' => $this->taint_count,
+                'canonical' => ($this->custom_taints[$id] ?? null) === $taint_type,
+            ];
+        } catch (Throwable $e) {
+            return ['error' => $e->getMessage()];
+        }
     }
 
     /**
-     * @param Channel<array{id: int|null, count: int}, string> $channel
+     * @param Channel<TaintRegistrationResult, string> $channel
      */
     private function registerTaintViaParent(Channel $channel, string $taint_type, ?CodeLocation $location): ?int
     {
-        if ($taint_type[0] === '(') {
-            return $this->reportTaintRegistrationError('Conditional taints cannot be used in this context', $location);
-        }
-
         $channel->send($taint_type);
         $response = $channel->receive();
-        $this->taint_count = $response['count'];
-
-        if ($response['id'] === null) {
-            return $this->reportTaintSlotsExhausted($location);
+        if (isset($response['error'])) {
+            throw new RuntimeException($response['error']);
+        }
+        $this->taint_count = max($this->taint_count, $response['count']);
+        if (isset($response['exhausted'])) {
+            return $this->reportTaintRegistrationError($response['exhausted'], $location);
         }
 
+        if ($response['canonical']) {
+            $this->custom_taints[$this->checkTaintBinding($taint_type, $response['id'])] = $taint_type;
+        }
         $this->taint_map[$taint_type] = $response['id'];
-        $this->custom_taints[$response['id']] = $taint_type;
 
         return $response['id'];
     }
 
-    private function reportTaintSlotsExhausted(?CodeLocation $location): ?int
+    /** @psalm-capabilities read-props */
+    private function taintSlotsExhaustedMessage(): string
     {
         $taints = implode(',', $this->custom_taints);
         $err = "No more taint slots left (using $taints), ";
@@ -715,7 +859,7 @@ final class Codebase
                 ' or use fewer custom taints and use some of the built-in taints!';
         }
 
-        return $this->reportTaintRegistrationError($err, $location);
+        return $err;
     }
 
     /**
@@ -756,13 +900,12 @@ final class Codebase
             return null;
         }
 
-        throw new RuntimeException($err);
+        throw new InvalidTaintException($err);
     }
 
     /**
      * Registers the custom taints psalm.xml declares (`<taintAnalysis><taints>`), and adds each to the aliases of
-     * built-in taints it names. Called before scanning, once the taints of a previous run are restored (see
-     * importCustomTaints()).
+     * built-in taints it names. Called before scanning: the cache generation, once it is bound, keeps their bits.
      *
      * @internal
      */
@@ -813,10 +956,11 @@ final class Codebase
      * Register an alias taint name based on one or more pre-existing taints.
      *
      * @throws AssertionError if the passed taint is already registered or if the alias uses some unregistered taints.
-     * @psalm-external-mutation-free
      */
     public function registerTaintAlias(string $taint_type, int $alias): int
     {
+        // a name that another process registered as a taint of the cache can't become an alias
+        $this->refreshCustomTaints();
         if (isset($this->taint_map[$taint_type])) {
             throw new AssertionError("A taint called $taint_type is already registered!");
         }
@@ -831,51 +975,6 @@ final class Codebase
         $this->taint_map[$taint_type] = $alias;
 
         return $alias;
-    }
-
-    /**
-     * Export the custom (non-builtin) taints registered so far, so they can be persisted across runs.
-     *
-     * Custom taint bits are assigned lazily, in the order taints are first encountered while scanning
-     * docblocks/plugins. Those bits are baked into the cached file/classlike storage. When a subsequent
-     * run reuses that cache, the defining docblocks are not re-parsed, so without restoring this mapping
-     * the same taint name would be assigned a different bit (or none at all), silently breaking the
-     * matching of cached sinks and sources. See {@see self::importCustomTaints()}.
-     *
-     * @return array{count: int, custom: array<int, string>, map: array<string, int>}
-     * @internal
-     * @psalm-mutation-free
-     */
-    public function exportCustomTaints(): array
-    {
-        return [
-            'count' => $this->taint_count,
-            'custom' => $this->custom_taints,
-            'map' => array_diff_key($this->taint_map, TaintKind::TAINT_NAMES),
-        ];
-    }
-
-    /**
-     * Restore the custom taint mapping persisted by a previous run (see {@see self::exportCustomTaints()}),
-     * so that taint bits baked into cached storage keep pointing at the same taint names.
-     *
-     * Must be called before any custom taint is registered in this run (i.e. before scanning), so it is a
-     * no-op if anything custom has already been registered.
-     *
-     * @param array{count: int, custom: array<int, string>, map: array<string, int>} $data
-     * @internal
-     * @psalm-external-mutation-free
-     */
-    public function importCustomTaints(array $data): void
-    {
-        if ($this->custom_taints !== []) {
-            return;
-        }
-
-        $this->taint_count = $data['count'];
-        $this->custom_taints = $data['custom'];
-        // Keep the builtin taints (and any already-registered alias) and add the persisted ones on top.
-        $this->taint_map += $data['map'];
     }
 
     /**
@@ -959,6 +1058,7 @@ final class Codebase
         // the classes scanned again may make other `new`
         $this->constructor_argument_starts = null;
         $this->populator->populateCodebase();
+        $this->refreshCustomTaints();
         // the files scanned again may declare other constants
         $this->global_constant_types_by_wildcard = [];
     }
@@ -1070,6 +1170,7 @@ final class Codebase
 
         $previous_stage = Perf\Collector::stage('scan.files');
         Perf\Collector::step($step);
+        $this->prepareCacheGeneration();
         $has_changes = $this->scanner->scanFiles($this->classlikes, $threads);
 
         // a taint analysis analyzes the bodies of inherited methods again, for the classes inheriting them (see
@@ -1089,6 +1190,7 @@ final class Codebase
             // the files scanned again may declare other constants
             $this->global_constant_types_by_wildcard = [];
         }
+        $this->refreshCustomTaints();
 
         Perf\Collector::stage($previous_stage);
     }
@@ -1124,7 +1226,7 @@ final class Codebase
 
     public function cacheClassLikeStorage(ClassLikeStorage $classlike_storage, string $file_path): void
     {
-        if (!$this->classlike_storage_provider->cache) {
+        if (!$this->classlike_storage_provider->cache || !$this->usesStorageCache()) {
             return;
         }
 
@@ -1143,6 +1245,10 @@ final class Codebase
      */
     public function tryExhumeClassLikeStorage(string $fq_classlike_name, string $file_path): bool
     {
+        if (!$this->usesStorageCache()) {
+            return false;
+        }
+
         $file_contents = $this->file_provider->getContents($file_path);
         $storage = $this->classlike_storage_provider->exhume(
             $fq_classlike_name,

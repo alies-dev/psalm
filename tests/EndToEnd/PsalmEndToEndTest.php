@@ -592,7 +592,7 @@ final class PsalmEndToEndTest extends PsalmEndToEndTestCase
         $result = $this->runPsalmInTheProject(['--consolidate-cache']);
         $this->assertSame(0, $result->getExitCode(), $result->getOutput() . $result->getErrorOutput());
         foreach (['php-parser', 'classlike_cache', 'file_cache', 'file_reference'] as $subdir) {
-            $versions = self::$tmpDir . '/cache/*/' . $subdir . '/*/*/*/';
+            $versions = self::$tmpDir . '/cache/*/analysis/*/*/*/' . $subdir . '/*/';
             $indexes = glob($versions . 'consolidated');
             $entries = glob($versions . '*');
             $this->assertNotFalse($indexes);

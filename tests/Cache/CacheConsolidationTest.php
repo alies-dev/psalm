@@ -153,7 +153,7 @@ final class CacheConsolidationTest extends TestCase
     /** The directory the cache of newCache() uses, with a trailing separator */
     private function directory(): string
     {
-        $directories = glob($this->cache_directory . '/*/test_subdir/*/*/*', GLOB_ONLYDIR);
+        $directories = glob($this->cache_directory . '/*/analysis/*/*/*/test_subdir/*', GLOB_ONLYDIR);
         $this->assertNotFalse($directories);
         $this->assertCount(1, $directories);
 
@@ -172,9 +172,7 @@ final class CacheConsolidationTest extends TestCase
     /** @return list<string> */
     private function fileNames(): array
     {
-        $files = glob($this->cache_directory . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . 'test_subdir'
-            . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR
-            . '*');
+        $files = glob($this->cache_directory . '/*/analysis/*/*/*/test_subdir/*/*');
         $this->assertNotFalse($files);
 
         $names = array_map(basename(...), $files);
@@ -242,8 +240,7 @@ final class CacheConsolidationTest extends TestCase
         [$busy, $idle] = $this->populateVersionSiblings($cache);
         $before = $this->contentsIn($busy);
         $shared_taints = $project . DIRECTORY_SEPARATOR . 'custom_taints';
-        $generation_taints = $busy . 'metadata' . DIRECTORY_SEPARATOR . 'custom_taints';
-        mkdir(dirname($generation_taints));
+        $generation_taints = dirname($busy, 2) . DIRECTORY_SEPARATOR . 'custom_taints';
         file_put_contents($shared_taints, 'shared taints');
         file_put_contents($generation_taints, 'generation taints');
 
@@ -358,7 +355,8 @@ final class CacheConsolidationTest extends TestCase
         $cache->saveItem('sibling', ['sibling']);
         $cache->setAnalysisPhpVersion(8_04_00);
 
-        return [$busy, dirname($busy) . DIRECTORY_SEPARATOR . '80300' . DIRECTORY_SEPARATOR];
+        // <activation>/<analysed PHP version>/test_subdir/<identity>/
+        return [$busy, dirname($busy, 3) . '/80300/test_subdir/' . basename($busy) . DIRECTORY_SEPARATOR];
     }
 
     /** @return array<string, string|false> */

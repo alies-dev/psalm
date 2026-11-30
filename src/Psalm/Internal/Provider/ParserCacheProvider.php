@@ -31,17 +31,25 @@ final class ParserCacheProvider
     public function __construct(Config $config, string $composerLock, CacheMode $mode = CacheMode::Persistent)
     {
         $deps = [
-            $composerLock,
             PHP_PARSER_VERSION,
             (string) filemtime(__DIR__.DIRECTORY_SEPARATOR.'StatementsProvider.php'),
         ];
 
-        $this->stmtCache = new Cache($config, self::PARSER_CACHE_DIRECTORY, $deps, $mode);
+        $this->stmtCache = new Cache($config, self::PARSER_CACHE_DIRECTORY, $deps, $mode, $composerLock);
     }
 
     public function consolidate(): void
     {
         $this->stmtCache->consolidate();
+    }
+
+    /**
+     * @return array{string, bool}|null see Cache::attachGeneration()
+     * @psalm-capabilities read-props|write-props
+     */
+    public function attachGeneration(CacheGenerationBinding $binding): ?array
+    {
+        return $this->stmtCache->attachGeneration($binding, false);
     }
 
     /** Makes the cache read and write the entries of the analysed PHP version and of the plugins of the analysis */

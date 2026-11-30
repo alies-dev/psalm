@@ -8,6 +8,8 @@ use Amp\Serialization\Serializer;
 use DirectoryIterator;
 use Generator;
 use Psalm\Config;
+use Psalm\Internal\Provider\AnalysisGeneration;
+use Psalm\Internal\Provider\CacheGenerationBinding;
 use RuntimeException;
 use UnexpectedValueException;
 use Webmozart\Assert\Assert;
@@ -51,6 +53,7 @@ use function pack;
 use function random_bytes;
 use function rename;
 use function restore_error_handler;
+use function rtrim;
 use function set_error_handler;
 use function str_ends_with;
 use function stream_copy_to_stream;
@@ -82,6 +85,9 @@ use const PHP_VERSION_ID;
  * two writers at once, leave the previous or the new record and never a mix of both. The checks of the
  * reader are there for files that were not written by this class (a full disk, a copy that was cut short).
  *
+ * The entries are in <subdir>/<identity>/ of an analysis generation (see AnalysisGeneration), whose shared lock the
+ * cache holds before its own while its directory is open.
+ *
  * @internal
  * @template T as array|object|string
  */
@@ -90,7 +96,7 @@ final class Cache
     public const LOCK_FILE = 'lock';
 
     /** Changing the format of the records, of the consolidated files or of the directories requires changing this. */
-    private const LAYOUT_VERSION = '5';
+    private const LAYOUT_VERSION = '6';
     private const RECORD_PREFIX_LENGTH = 28;
     private const CONSOLIDATED_INDEX = 'consolidated';
     private const TEMP_SUFFIX = '.tmp';
@@ -99,15 +105,24 @@ final class Cache
     /** The dictionary is built again when the records are this many times what it was built for */
     private const DICTIONARY_REBUILD_FACTOR = 4;
 
-    /** <subdir>/<identity>/, which has a directory for each plugin activation; null in memory */
-    private readonly ?string $identity_dir;
+    /** The directory of the generations (see AnalysisGeneration::root()); null in memory */
+    private readonly ?string $generation_root;
+
+    /** <subdir>/<identity>/, the directory of the entries in a generation */
+    private readonly string $entries_dir;
 
     private PluginActivation $activation;
 
-    /** The directory of the activation, which has a directory for each analysed PHP version; null in memory */
-    private ?string $versions_dir = null;
+    /** Chooses the generation of each scope for the providers the cache belongs to, see attachGeneration() */
+    private ?CacheGenerationBinding $binding = null;
 
-    /** The directory of the analysed PHP version's entries; null until open() makes it */
+    /** Whether the entries hold custom taint bits, which only the codebase bound to the registry may persist */
+    private bool $taint_bearing = false;
+
+    /** Whether the entries of the scope stay in memory because the binding chose no generation */
+    private bool $detached = false;
+
+    /** The directory of the entries of the scope; null until open() makes it */
     private ?string $dir = null;
 
     private int $analysis_php_version_id = PHP_VERSION_ID;
@@ -151,6 +166,9 @@ final class Cache
     /** @var resource|null */
     private mixed $lock = null;
 
+    /** @var resource|null the lock of the generation, see AnalysisGeneration */
+    private mixed $generation_lock = null;
+
     private readonly bool $arrayCache;
 
     private readonly bool $read_only;
@@ -160,31 +178,40 @@ final class Cache
         string $subdir,
         array $dependencies = [],
         CacheMode $mode = CacheMode::Persistent,
+        string $composer_lock = '',
     ) {
         $this->serializer = $config->getCacheSerializer();
         $this->consolidated_serializer = $this->serializer;
         $this->arrayCache = $config->array_cache;
         $this->read_only = $mode === CacheMode::ReadOnly;
         $this->activation = PluginActivation::none();
-        if ($mode === CacheMode::Memory) {
-            $this->identity_dir = null;
-            return;
-        }
+        $this->generation_root = AnalysisGeneration::root($config, $composer_lock, $mode);
 
         $hash = hash_init('xxh128');
         foreach ($dependencies as $dep) {
             hash_update($hash, (string) $dep);
             hash_update($hash, "\0");
         }
-        hash_update($hash, $config->computeHash());
-        hash_update($hash, "\0");
-        hash_update($hash, $this->serializer->serialize($this->serializer));
-        hash_update($hash, "\0");
         hash_update($hash, self::LAYOUT_VERSION);
 
-        $this->identity_dir = $mode->getDirectory($config) . DIRECTORY_SEPARATOR . $subdir . DIRECTORY_SEPARATOR
-            . hash_final($hash) . DIRECTORY_SEPARATOR;
-        $this->versions_dir = $this->identity_dir . $this->activation->digest . DIRECTORY_SEPARATOR;
+        $this->entries_dir = $subdir . DIRECTORY_SEPARATOR . hash_final($hash) . DIRECTORY_SEPARATOR;
+    }
+
+    /**
+     * Makes the binding choose the generation of each scope, instead of the generation of its activation and analysed
+     * PHP version. A null generation keeps the entries of the scope in memory.
+     *
+     * @param bool $taint_bearing whether the entries hold custom taint bits
+     * @return array{string, bool}|null the directory of the generations and whether the cache only reads them, or null
+     *     when the cache keeps its entries in memory
+     * @psalm-capabilities read-props|write-this-props
+     */
+    public function attachGeneration(CacheGenerationBinding $binding, bool $taint_bearing): ?array
+    {
+        $this->binding = $binding;
+        $this->taint_bearing = $taint_bearing;
+
+        return $this->generation_root === null ? null : [$this->generation_root, $this->read_only];
     }
 
     /**
@@ -214,15 +241,14 @@ final class Cache
                 $this->cache = [];
                 $this->cache_by_version = [];
             }
-            $this->versions_dir = $this->identity_dir === null || $activation->digest === null
-                ? null
-                : $this->identity_dir . $activation->digest . DIRECTORY_SEPARATOR;
         }
 
         if (!$activation->provisional) {
             $this->set_aside = null;
         }
         $this->activation = $activation;
+        // the generation may have another resolution with an activation that is no longer provisional
+        $this->detached = false;
     }
 
     /**
@@ -247,13 +273,15 @@ final class Cache
             return;
         }
 
-        if ($this->versions_dir === null || $this->read_only) {
+        // the entries a writable directory holds are on disk, the others only in memory
+        if ($this->dir === null || $this->read_only) {
             $this->cache_by_version[$this->analysis_php_version_id] = $this->cache;
             $this->cache = $this->cache_by_version[$analysis_php_version_id] ?? [];
             unset($this->cache_by_version[$analysis_php_version_id]);
         }
         $this->analysis_php_version_id = $analysis_php_version_id;
         $this->close();
+        $this->detached = false;
     }
 
     private function close(): void
@@ -261,13 +289,18 @@ final class Cache
         // Another process can clear the generation once we release its guard.
         if ($this->read_only) {
             $this->read_only_disk_cache = [];
-        } elseif ($this->versions_dir !== null) {
+        } elseif ($this->dir !== null) {
             $this->cache = [];
         }
 
         if ($this->lock !== null) {
             $lock = $this->lock;
             $this->lock = null;
+            fclose($lock);
+        }
+        if ($this->generation_lock !== null) {
+            $lock = $this->generation_lock;
+            $this->generation_lock = null;
             fclose($lock);
         }
         $this->dir = null;
@@ -278,25 +311,45 @@ final class Cache
     }
 
     /**
-     * Opens the directory of the analysed PHP version on first use, and returns it. A writable cache creates the
-     * directory. The caches are opened late because they exist before the analysis knows its PHP version.
+     * The directory of the entries of the scope, which it opens on first use, or null if they stay in memory. The
+     * caches are opened late because they exist before the analysis knows its PHP version and its plugins.
      */
-    private function open(): string
+    private function disk(): ?string
     {
         if ($this->dir !== null) {
             return $this->dir;
         }
+        if ($this->detached || $this->generation_root === null || $this->activation->digest === null) {
+            return null;
+        }
 
-        assert($this->versions_dir !== null);
-        $dir = $this->versions_dir . $this->analysis_php_version_id . DIRECTORY_SEPARATOR;
+        $generation = $this->binding !== null
+            ? $this->binding->resolve($this->taint_bearing)
+            : AnalysisGeneration::path(
+                $this->generation_root,
+                $this->activation->digest,
+                $this->analysis_php_version_id,
+            );
+        if ($generation === null) {
+            $this->detached = true;
+
+            return null;
+        }
+
+        return $this->open($generation);
+    }
+
+    /**
+     * Opens the directory of the entries in the generation, under the shared lock of the generation and then its
+     * own. A writable cache creates the directory.
+     */
+    private function open(string $generation): string
+    {
+        $dir = $generation . $this->entries_dir;
         if ($this->read_only) {
-            // The lock keeps maintenance from replacing or removing data files under the reader.
-            $lock_path = $dir . self::LOCK_FILE;
-            $lock = is_file($lock_path) ? self::quietly(static fn() => fopen($lock_path, 'r')) : false;
-            if ($lock !== false) {
-                flock($lock, LOCK_SH);
-                $this->lock = $lock;
-            }
+            // The locks keep maintenance from replacing or removing data files under the reader.
+            $this->generation_lock = self::sharedLockIfExists($generation . self::LOCK_FILE);
+            $this->lock = self::sharedLockIfExists($dir . self::LOCK_FILE);
         } else {
             if (!is_dir($dir)) {
                 error_clear_last();
@@ -309,15 +362,53 @@ final class Cache
                 }
             }
 
-            $lock = fopen($dir . self::LOCK_FILE, 'c');
-            assert($lock !== false);
-            flock($lock, LOCK_SH);
-            $this->lock = $lock;
+            $this->generation_lock = self::lock($generation . self::LOCK_FILE, LOCK_SH);
+            $this->lock = self::lock($dir . self::LOCK_FILE, LOCK_SH);
         }
         $this->dir = $dir;
         $this->readIndex($dir);
 
         return $dir;
+    }
+
+    /** @return resource|null */
+    private static function sharedLockIfExists(string $path): mixed
+    {
+        $lock = is_file($path) ? self::quietly(static fn() => fopen($path, 'r')) : false;
+        if ($lock === false) {
+            return null;
+        }
+        flock($lock, LOCK_SH);
+
+        return $lock;
+    }
+
+    /**
+     * Creates the lock file if needed, and locks it. With LOCK_NB, null means that another process holds a lock that
+     * conflicts.
+     *
+     * @return resource|null
+     */
+    private static function lock(string $path, int $operation): mixed
+    {
+        if (is_link($path)) {
+            throw new RuntimeException('Cache lock is a symbolic link ' . $path);
+        }
+        error_clear_last();
+        $lock = @fopen($path, 'c');
+        if ($lock === false) {
+            $reason = error_get_last()['message'] ?? null;
+            throw new RuntimeException('Could not open cache lock ' . $path . ($reason === null ? '' : ': ' . $reason));
+        }
+        if (!flock($lock, $operation, $would_block)) {
+            fclose($lock);
+            if ($would_block === 1) {
+                return null;
+            }
+            throw new RuntimeException('Could not acquire cache lock ' . $path);
+        }
+
+        return $lock;
     }
 
     private function readIndex(string $dir): void
@@ -351,56 +442,55 @@ final class Cache
     /**
      * Moves every entry into a single data file, so that the cache is a handful of files rather than
      * one per entry, and so that a process only reads the entries it asks for. With zstd the records of the data
-     * file are compressed with a dictionary, which the index holds. It consolidates every plugin activation and
-     * analysed PHP version on disk, without loading any plugin. A version with no new entries is left as it is.
+     * file are compressed with a dictionary, which the index holds. It consolidates the entries of every generation of
+     * the configuration, without loading any plugin. It skips a generation that `--clear-cache` is clearing, entries
+     * that a run has open, and entries with nothing new.
      */
     public function consolidate(): void
     {
-        if ($this->identity_dir === null || $this->read_only || !is_dir($this->identity_dir)) {
+        if ($this->generation_root === null || $this->read_only || !is_dir($this->generation_root)) {
             return;
         }
 
         $this->close();
-        foreach (new DirectoryIterator($this->identity_dir) as $activation) {
+        // not glob(), which would read wildcards in the path of the cache directory
+        foreach (new DirectoryIterator($this->generation_root) as $activation) {
             $name = $activation->getFilename();
             if (strlen($name) !== 32 || !ctype_xdigit($name) || $activation->isLink() || !$activation->isDir()) {
                 continue;
             }
 
-            // not glob(), which would read wildcards in the path of the cache directory
-            foreach (new DirectoryIterator($activation->getPathname()) as $f) {
-                if (!ctype_digit($f->getFilename()) || $f->isLink() || !$f->isDir()) {
+            foreach (new DirectoryIterator($activation->getPathname()) as $version) {
+                if (!ctype_digit($version->getFilename()) || $version->isLink() || !$version->isDir()) {
                     continue;
                 }
 
-                $dir = $f->getPathname() . DIRECTORY_SEPARATOR;
-                $lock_path = $dir . self::LOCK_FILE;
-                if (is_link($lock_path)) {
-                    throw new RuntimeException('Cache lock is a symbolic link ' . $lock_path);
-                }
-                error_clear_last();
-                $lock = @fopen($lock_path, 'c');
-                if ($lock === false) {
-                    $reason = error_get_last()['message'] ?? null;
-                    throw new RuntimeException(
-                        'Could not open cache lock ' . $lock_path . ($reason === null ? '' : ': ' . $reason),
-                    );
+                $generation = $version->getPathname() . DIRECTORY_SEPARATOR;
+                $dir = $generation . $this->entries_dir;
+                if (!is_dir($dir) || is_link(rtrim($dir, DIRECTORY_SEPARATOR))) {
+                    continue;
                 }
 
+                $generation_lock = self::lock($generation . self::LOCK_FILE, LOCK_SH | LOCK_NB);
+                if ($generation_lock === null) {
+                    continue;
+                }
                 try {
-                    if (!flock($lock, LOCK_EX | LOCK_NB, $would_block)) {
-                        if ($would_block === 1) {
-                            continue;
-                        }
-                        throw new RuntimeException('Could not acquire cache lock ' . $lock_path);
+                    $lock = self::lock($dir . self::LOCK_FILE, LOCK_EX | LOCK_NB);
+                    if ($lock === null) {
+                        continue;
                     }
-                    if (self::hasNewFiles($dir)) {
-                        $this->readIndex($dir);
-                        $this->consolidateVersion($dir);
+                    try {
+                        if (self::hasNewFiles($dir)) {
+                            $this->readIndex($dir);
+                            $this->consolidateVersion($dir);
+                        }
+                    } finally {
+                        $this->close();
+                        fclose($lock);
                     }
                 } finally {
-                    $this->close();
-                    fclose($lock);
+                    fclose($generation_lock);
                 }
             }
         }
@@ -612,11 +702,12 @@ final class Cache
             return $cached_hash;
         }
 
-        if ($this->versions_dir === null) {
+        $dir = $this->disk();
+        if ($dir === null) {
             return null;
         }
 
-        $path = $this->open() . hash('xxh128', $key);
+        $path = $dir . hash('xxh128', $key);
         $f = self::quietly(static fn(): mixed => fopen($path, 'rb'));
         if ($f !== false) {
             $stat = fstat($f);
@@ -648,11 +739,10 @@ final class Cache
      */
     public function isCold(): bool
     {
-        if ($this->versions_dir === null) {
+        $dir = $this->disk();
+        if ($dir === null) {
             return false;
         }
-
-        $dir = $this->versions_dir . $this->analysis_php_version_id . DIRECTORY_SEPARATOR;
 
         if (!is_dir($dir)) {
             return true;
@@ -676,11 +766,10 @@ final class Cache
             return true;
         }
 
-        if ($this->versions_dir === null) {
+        $dir = $this->disk();
+        if ($dir === null) {
             return false;
         }
-
-        $dir = $this->open();
 
         return isset($this->consolidated[$key]) || file_exists($dir . hash('xxh128', $key));
     }
@@ -693,11 +782,11 @@ final class Cache
             return $combined[1];
         }
 
-        if ($this->versions_dir === null) {
+        $dir = $this->disk();
+        if ($dir === null) {
             return null;
         }
 
-        $dir = $this->open();
         $entry = null;
         $from_consolidated = false;
         // A loose record is newer than the consolidated one, so unless the caller knows what it wants,
@@ -736,9 +825,7 @@ final class Cache
      */
     public function forgetItem(string $key): void
     {
-        if ($this->versions_dir !== null) {
-            $this->open();
-        }
+        $this->disk();
         unset($this->cache[$key], $this->read_only_disk_cache[$key], $this->consolidated[$key]);
     }
 
@@ -756,7 +843,7 @@ final class Cache
     /** @param T $item */
     public function saveItem(string $key, array|object|string $item, ?string $hash = null): void
     {
-        $dir = $this->versions_dir !== null ? $this->open() : null;
+        $dir = $this->disk();
         // Assume all threads will store the same contents.
         // If the assumption is wrong, it will get fixed on the next run.
         if ($hash === null) {

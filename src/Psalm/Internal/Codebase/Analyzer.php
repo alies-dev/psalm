@@ -258,6 +258,7 @@ final class Analyzer
         Perf\Collector::stage('analysis.setup');
 
         $codebase = $project_analyzer->getCodebase();
+        $codebase->prepareCacheGeneration();
 
         $scanned = $codebase->scanner->getScannedFiles();
         $changed_files = [];
@@ -300,6 +301,7 @@ final class Analyzer
 
         if ($codebase->taint_flow_graph) {
             Perf\Collector::stage('taint');
+            $codebase->refreshCustomTaints();
             $codebase->taint_flow_graph->connectSinksAndSources($codebase->progress);
         }
 
@@ -387,7 +389,12 @@ final class Analyzer
             await($pool->runAll(new InitAnalyzerTask));
             Perf\Collector::poolStep('init_us');
             try {
-                $pool->run($this->files_to_analyze, AnalyzerTask::class, $task_done_closure);
+                $pool->run(
+                    $this->files_to_analyze,
+                    AnalyzerTask::class,
+                    $task_done_closure,
+                    $codebase->registerTaintFromWorker(...),
+                );
             } catch (TaskCrashedException $e) {
                 $this->throwUnlessFileChanged($codebase, $e);
             }

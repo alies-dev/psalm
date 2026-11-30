@@ -8,13 +8,15 @@ use Amp\Cancellation;
 use Amp\Parallel\Worker\Task;
 use Amp\Sync\Channel;
 use Override;
+use Psalm\Codebase;
 use Psalm\Internal\Analyzer\ProjectAnalyzer;
 use Psalm\Internal\Crash\CrashContext;
 use Throwable;
 
 /**
  * @internal
- * @implements Task<null, array{id: int|null, count: int}, string>
+ * @psalm-import-type TaintRegistrationResult from Codebase
+ * @implements Task<null, TaintRegistrationResult, string>
  */
 final class ScannerTask implements Task
 {

@@ -260,16 +260,6 @@ final class ProjectAnalyzer
         $this->providers = $providers;
         $providers->setAnalysisPhpVersion($codebase->analysis_php_version_id);
 
-        // Restore the custom taint name->bit mapping from a previous run before anything is scanned, so
-        // that the taint bits baked into the reused storage cache keep matching their taint names.
-        if ($this->project_cache_provider) {
-            $custom_taints = $this->project_cache_provider->loadCustomTaints();
-
-            if ($custom_taints !== null) {
-                $this->codebase->importCustomTaints($custom_taints);
-            }
-        }
-
         $this->codebase->registerConfigTaints();
 
         $this->config->processPluginFileExtensions($this);
@@ -401,6 +391,8 @@ final class ProjectAnalyzer
         $this->visitAutoloadFiles();
         $this->codebase->diff_methods = true;
         $server->logInfo("Initializing: Loading Reference Cache...");
+        // whether the results of the cache are those of this codebase is decided before any is read
+        $this->codebase->prepareCacheGeneration();
         $this->file_reference_provider->loadReferenceCache();
         $this->codebase->enterServerMode();
 
@@ -526,6 +518,8 @@ final class ProjectAnalyzer
         }
 
         Perf\Collector::step('reference_cache.load');
+        // whether the results of the cache are those of this codebase is decided before any is read
+        $this->codebase->prepareCacheGeneration();
         $reference_cache = $this->file_reference_provider->loadReferenceCache(true);
 
         if ($diff
@@ -1070,6 +1064,8 @@ final class ProjectAnalyzer
         }
 
         Perf\Collector::step('reference_cache.load');
+        // whether the results of the cache are those of this codebase is decided before any is read
+        $this->codebase->prepareCacheGeneration();
         $this->file_reference_provider->loadReferenceCache();
 
         $this->codebase->scanFiles($this->scanThreads, 'scan.project');
@@ -1113,19 +1109,6 @@ final class ProjectAnalyzer
 
         if ($this->project_cache_provider) {
             $this->project_cache_provider->processSuccessfulRun($start_time, $psalm_version);
-        }
-    }
-
-    /**
-     * Persist the custom taint mapping (possibly extended with taints registered this run) so the next run
-     * reusing this cache resolves the same taint names to the same bits. Unlike {@see self::finish()} this
-     * runs after every analysis (including individual files/folders and diff runs), because those runs also
-     * write taint bits into the file/classlike storage cache.
-     */
-    public function persistCustomTaints(): void
-    {
-        if ($this->project_cache_provider) {
-            $this->project_cache_provider->saveCustomTaints($this->codebase->exportCustomTaints());
         }
     }
 

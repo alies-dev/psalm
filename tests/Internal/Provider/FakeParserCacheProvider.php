@@ -9,6 +9,7 @@ use PhpParser\Error;
 use PhpParser\Node\Stmt;
 use Psalm\Internal\Analyzer\ProjectAnalyzer;
 use Psalm\Internal\PluginActivation;
+use Psalm\Internal\Provider\CacheGenerationBinding;
 use Psalm\Internal\Provider\ParserCacheProvider;
 
 use function serialize;
@@ -38,6 +39,17 @@ final class FakeParserCacheProvider extends ParserCacheProvider
     #[Override]
     public function setScope(int $analysis_php_version_id, PluginActivation $activation): void
     {
+    }
+
+    /**
+     * The statements stay in memory
+     *
+     * @psalm-pure
+     */
+    #[Override]
+    public function attachGeneration(CacheGenerationBinding $binding): ?array
+    {
+        return null;
     }
 
     #[Override]

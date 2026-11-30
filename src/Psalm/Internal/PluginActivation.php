@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Psalm\Internal;
 
 use function hash;
+use function str_starts_with;
 
 /**
  * The plugins and hooks an analysis runs with, which the results in its caches depend on (see
@@ -76,5 +77,15 @@ final class PluginActivation
     public function asProvisional(): self
     {
         return new self($this->key, $this->digest, true);
+    }
+
+    /**
+     * Whether this is the activation of the scan of the preloaded stubs (see preload())
+     *
+     * @psalm-mutation-free
+     */
+    public function isPreload(): bool
+    {
+        return str_starts_with($this->key, "preload\0");
     }
 }

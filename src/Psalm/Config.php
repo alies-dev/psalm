@@ -47,6 +47,7 @@ use Psalm\Internal\Perf;
 use Psalm\Internal\PluginActivation;
 use Psalm\Internal\Provider\AddRemoveTaints\HtmlFunctionTainter;
 use Psalm\Internal\Provider\AddRemoveTaints\JsonFunctionTainter;
+use Psalm\Internal\Provider\AnalysisGeneration;
 use Psalm\Internal\Scanner\FileScanner;
 use Psalm\Internal\ZstdSerializer;
 use Psalm\Issue\ArgumentIssue;
@@ -163,6 +164,7 @@ use function substr;
 use function substr_count;
 use function sys_get_temp_dir;
 use function unlink;
+use function usort;
 use function version_compare;
 
 use const DIRECTORY_SEPARATOR;
@@ -4071,8 +4073,8 @@ final class Config
                 if ($object === '.' || $object === '..' || ($lock !== null && $object === Cache::LOCK_FILE)) {
                     continue;
                 }
-                if (!$inside_version && $object === 'custom_taints') {
-                    // An analysis can reuse the project-wide mapping as soon as any provider lock is released.
+                if (!$inside_version && $object === AnalysisGeneration::REGISTRY) {
+                    // the project-wide mapping of older Psalm versions, which their entries may still need
                     $keep_directory = true;
                     continue;
                 }
@@ -4092,6 +4094,12 @@ final class Config
             if (!$cleared) {
                 return false;
             }
+            // the registry names the taint bits of the entries of a generation, so it and its lock go after them
+            usort(
+                $files,
+                static fn(string $a, string $b): int => str_starts_with(basename($a), AnalysisGeneration::REGISTRY)
+                    <=> str_starts_with(basename($b), AnalysisGeneration::REGISTRY),
+            );
             foreach ($files as $path) {
                 error_clear_last();
                 try {

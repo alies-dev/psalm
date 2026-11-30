@@ -8,6 +8,7 @@ use Amp\Cancellation;
 use Amp\Parallel\Worker\Task;
 use Amp\Sync\Channel;
 use Override;
+use Psalm\Codebase;
 use Psalm\Internal\Analyzer\ProjectAnalyzer;
 use Psalm\Internal\Codebase\Analyzer;
 use Psalm\Internal\Crash\CrashContext;
@@ -15,12 +16,12 @@ use Throwable;
 
 /**
  * @internal
- * @implements Task<int, void, void>
+ * @psalm-import-type TaintRegistrationResult from Codebase
+ * @implements Task<int, TaintRegistrationResult, string>
  */
 final class AnalyzerTask implements Task
 {
     /**
-     * @psalm-suppress PossiblyUnusedMethod
      * @psalm-mutation-free
      */
     public function __construct(private string $file)
@@ -30,11 +31,15 @@ final class AnalyzerTask implements Task
     public function run(Channel $channel, Cancellation $cancellation): int
     {
         $pa = ProjectAnalyzer::getInstance();
+        $codebase = $pa->getCodebase();
+        $codebase->setTaintRegistrationChannel($channel);
 
         try {
             return Analyzer::analysisWorker($pa->getConfig(), $pa->progress, $this->file);
         } catch (Throwable $e) {
             throw CrashContext::forParent($e);
+        } finally {
+            $codebase->setTaintRegistrationChannel(null);
         }
     }
 }

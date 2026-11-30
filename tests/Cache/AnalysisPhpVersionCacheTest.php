@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Psalm\Tests\Cache;
 
+use Closure;
 use Override;
 use Psalm\Config;
 use Psalm\Internal\Analyzer\ProjectAnalyzer;
@@ -13,6 +14,7 @@ use Psalm\Internal\IncludeCollector;
 use Psalm\Internal\PluginActivation;
 use Psalm\Internal\Provider\AddRemoveTaints\HtmlFunctionTainter;
 use Psalm\Internal\Provider\AddRemoveTaints\JsonFunctionTainter;
+use Psalm\Internal\Provider\AnalysisGeneration;
 use Psalm\Internal\Provider\ClassLikeStorageCacheProvider;
 use Psalm\Internal\Provider\FakeFileProvider;
 use Psalm\Internal\Provider\FileReferenceCacheProvider;
@@ -25,6 +27,7 @@ use Psalm\IssueBuffer;
 use Psalm\Tests\Config\Plugin\ReportabilityExpandingHook;
 use Psalm\Tests\TestCase;
 use Psalm\Tests\TestConfig;
+use Psalm\Type\TaintKind;
 use Symfony\Component\Filesystem\Filesystem;
 
 use function array_diff;
@@ -34,11 +37,15 @@ use function array_keys;
 use function array_map;
 use function array_values;
 use function basename;
+use function clearstatcache;
 use function dirname;
 use function file_put_contents;
+use function fileinode;
 use function gc_collect_cycles;
 use function glob;
 use function hash;
+use function hash_file;
+use function is_dir;
 use function ksort;
 use function microtime;
 use function mkdir;
@@ -144,8 +151,9 @@ final class AnalysisPhpVersionCacheTest extends TestCase
     }
 
     /**
-     * The caches were opened for 8.2 when a new analyzer on the same providers is set to 7.4: the run at 7.4 writes
-     * the entries of 7.4, and none for the version of the process, which it never analysed for
+     * The caches were opened for 8.2 when a new analyzer on the same providers is set to 7.4: the providers keep the
+     * generation of 8.2 on disk, and the run at 7.4 keeps its entries in memory. It reports the issues of 7.4, and no
+     * directory holds what was parsed for another PHP version than its own.
      */
     public function testVersionSetAfterTheCachesWereOpenedForAnotherOne(): void
     {
@@ -156,15 +164,13 @@ final class AnalysisPhpVersionCacheTest extends TestCase
         self::assertSame(self::ISSUES_FOR_7_4, $this->analyze($config, $providers, '7.4'));
 
         foreach (['php-parser', 'file_cache', 'classlike_cache', 'file_reference'] as $subdir) {
-            self::assertSame([7_04_00, 8_02_00], array_keys(self::versionDirectories($config, $subdir)), $subdir);
+            self::assertSame([8_02_00], array_keys(self::versionDirectories($config, $subdir)), $subdir);
         }
 
         $m_path = $config->base_dir . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'M.php';
         $other_process = new ParserCacheProvider($config, '');
         $other_process->setScope(7_04_00, PluginActivation::none());
-        $statements = $other_process->loadStatementsFromCache($m_path, self::FILES['M.php']);
-        self::assertNotNull($statements);
-        self::assertCount(1, $statements[1], 'the parse error of 7.4');
+        self::assertNull($other_process->loadStatementsFromCache($m_path, self::FILES['M.php']));
         $other_process->setScope(8_02_00, PluginActivation::none());
         $statements = $other_process->loadStatementsFromCache($m_path, self::FILES['M.php']);
         self::assertNotNull($statements);
@@ -172,8 +178,28 @@ final class AnalysisPhpVersionCacheTest extends TestCase
     }
 
     /**
+     * After a run at 8.2, a new analyzer on the same providers runs at 7.4 in memory: a new process at 7.4 finds no
+     * entry of it, and reports the issues a run without a cache does
+     */
+    public function testNewProcessAtTheVersionOfALaterAnalyzerReportsWhatANoCacheRunDoes(): void
+    {
+        $config = $this->newConfig();
+        $providers = $this->newProviders($config, CacheMode::Persistent);
+        self::assertSame([], $this->analyze($config, $providers, '8.2'));
+        self::assertSame(self::ISSUES_FOR_7_4, $this->analyze($config, $providers, '7.4'));
+
+        $without_cache = $this->analyze($config, $this->newProviders($config, CacheMode::Memory), '7.4');
+        self::assertSame(self::ISSUES_FOR_7_4, $without_cache);
+        self::assertSame(
+            $without_cache,
+            $this->analyze($config, $this->newProviders($config, CacheMode::Persistent), '7.4'),
+        );
+    }
+
+    /**
      * The parser outlives the analyzer: a new analyzer that analyses for another PHP version must not parse with the
-     * parser of the one before, and store what it parsed as the statements of its own version
+     * parser of the one before, and store what it parsed as the statements of its own version. The providers keep the
+     * generation of 7.4 on disk, so the statements of the PHP version of the process stay in memory.
      */
     public function testNewAnalyzerDoesNotParseForThePhpVersionOfTheOneBefore(): void
     {
@@ -187,9 +213,16 @@ final class AnalysisPhpVersionCacheTest extends TestCase
         // without RuntimeCaches::clearAll(), which drops the parser
         (new ProjectAnalyzer($config, $providers))->getCodebase()->getStatementsForFile($m_path);
 
-        $statements = (new ParserCacheProvider($config, ''))->loadStatementsFromCache($m_path, self::FILES['M.php']);
+        $statements = $providers->parser_cache_provider?->loadStatementsFromCache($m_path, self::FILES['M.php']);
         self::assertNotNull($statements);
         self::assertSame([], $statements[1], 'the statements of the PHP version of the process have no parse error');
+
+        $other_process = new ParserCacheProvider($config, '');
+        self::assertNull($other_process->loadStatementsFromCache($m_path, self::FILES['M.php']));
+        $other_process->setScope(7_04_00, PluginActivation::none());
+        $statements = $other_process->loadStatementsFromCache($m_path, self::FILES['M.php']);
+        self::assertNotNull($statements);
+        self::assertCount(1, $statements[1], 'the parse error of 7.4');
     }
 
     /**
@@ -270,6 +303,61 @@ final class AnalysisPhpVersionCacheTest extends TestCase
         $config = $this->newConfig($base_dir, $stub);
         $providers = $this->newProviders($config, CacheMode::Persistent, $after);
         self::assertSame($cold, $this->analyze($config, $providers, '8.2', true));
+    }
+
+    /**
+     * A run whose custom taints can't be those of the registry of the generation keeps every result in memory: it
+     * writes no reference and no marker, and the next diff run reports what a run without a cache reports
+     */
+    public function testRunRefusedByTheRegistryKeepsItsResultsInMemory(): void
+    {
+        $files = ['K.php' => '<?php
+            /** @psalm-taint-source kind */
+            function source(): string { return ""; }
+
+            /** @psalm-taint-sink kind $s */
+            function sink(string $s): void {}
+
+            sink(source());'];
+        $config = $this->newConfig();
+        $track = static function (ProjectAnalyzer $project_analyzer): void {
+            $project_analyzer->trackTaintedInputs();
+        };
+        $providers = $this->newProviders($config, CacheMode::Memory, $files);
+        $without_cache = $this->analyze($config, $providers, '8.2', true, $track);
+        self::assertCount(1, $without_cache);
+        self::assertStringStartsWith('TaintedCustom K.php:', $without_cache[0]);
+
+        $providers = $this->newProviders($config, CacheMode::Persistent, $files);
+        self::assertSame($without_cache, $this->analyze($config, $providers, '8.2', true, $track));
+        $references = self::filesIn(self::versionDirectories($config, 'file_reference')[8_02_00]);
+        $root = AnalysisGeneration::root($config, '', CacheMode::Persistent);
+        $digest = PluginActivation::none()->digest;
+        self::assertNotNull($root);
+        self::assertNotNull($digest);
+        $good_run = AnalysisGeneration::path($root, $digest, 8_02_00) . 'good_run';
+        $marker = fileinode($good_run);
+
+        // kind is a built-in taint for this run, and a custom one in the registry
+        $providers = $this->newProviders($config, CacheMode::Persistent, $files);
+        $refused = $this->analyze(
+            $config,
+            $providers,
+            '8.2',
+            true,
+            static function (ProjectAnalyzer $project_analyzer): void {
+                $project_analyzer->trackTaintedInputs();
+                $project_analyzer->getCodebase()->registerTaintAlias('kind', TaintKind::INPUT_HTML);
+            },
+        );
+        self::assertNotSame($without_cache, $refused);
+        self::assertSame($references, self::filesIn(self::versionDirectories($config, 'file_reference')[8_02_00]));
+        clearstatcache(true, $good_run);
+        self::assertSame($marker, fileinode($good_run));
+
+        $providers = $this->newProviders($config, CacheMode::Persistent, $files);
+        self::assertSame($without_cache, $this->analyze($config, $providers, '8.2', true, $track));
+        self::assertTrue(ProjectAnalyzer::getInstance()->getCodebase()->diff_run);
     }
 
     /** The statements of the preloaded stubs stay on disk for the next run, apart from those of the analysis */
@@ -387,8 +475,9 @@ final class AnalysisPhpVersionCacheTest extends TestCase
         $parser = $providers->parser_cache_provider;
         self::assertNotNull($parser?->loadStatementsFromCache($path, $contract['Contract.php']));
         self::assertSame([], glob(
-            $config->getCacheDirectory() . DIRECTORY_SEPARATOR . 'php-parser' . DIRECTORY_SEPARATOR . '*'
-                . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . hash('xxh128', $path),
+            $config->getCacheDirectory() . DIRECTORY_SEPARATOR . 'analysis' . DIRECTORY_SEPARATOR . '*'
+                . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . 'php-parser'
+                . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . hash('xxh128', $path),
         ));
     }
 
@@ -466,27 +555,46 @@ final class AnalysisPhpVersionCacheTest extends TestCase
     }
 
     /**
-     * The directory of each analysed PHP version of the cache, in any plugin activation, read without glob(), which
-     * would read wildcards in the path of the cache directory
+     * The directory of the entries of each analysed PHP version of the cache, in any plugin activation, read without
+     * glob(), which would read wildcards in the path of the cache directory
      *
      * @return array<int, string>
      */
     private static function versionDirectories(Config $config, string $subdir): array
     {
-        $identities = $config->getCacheDirectory() . DIRECTORY_SEPARATOR . $subdir;
+        $identities = $config->getCacheDirectory() . DIRECTORY_SEPARATOR . 'analysis';
         $directories = [];
         foreach (self::namesIn($identities) as $identity) {
             $activations = $identities . DIRECTORY_SEPARATOR . $identity;
             foreach (self::namesIn($activations) as $activation) {
                 $versions = $activations . DIRECTORY_SEPARATOR . $activation;
                 foreach (self::namesIn($versions) as $version) {
-                    $directories[(int) $version] = $versions . DIRECTORY_SEPARATOR . $version;
+                    $entries = $versions . DIRECTORY_SEPARATOR . $version . DIRECTORY_SEPARATOR . $subdir;
+                    if (is_dir($entries)) {
+                        foreach (self::namesIn($entries) as $hash) {
+                            $directories[(int) $version] = $entries . DIRECTORY_SEPARATOR . $hash;
+                        }
+                    }
                 }
             }
         }
         ksort($directories);
 
         return $directories;
+    }
+
+    /** @return array<string, string> the xxh128 of each file of the directory but the lock, by name */
+    private static function filesIn(string $directory): array
+    {
+        $files = [];
+        foreach (self::namesIn($directory) as $name) {
+            if ($name !== 'lock') {
+                $files[$name] = (string) hash_file('xxh128', $directory . DIRECTORY_SEPARATOR . $name);
+            }
+        }
+        ksort($files);
+
+        return $files;
     }
 
     /** @return list<string> */
@@ -570,15 +678,24 @@ final class AnalysisPhpVersionCacheTest extends TestCase
 
     /**
      * @param ?string $php_version null for the PHP version of the process
+     * @param (Closure(ProjectAnalyzer): void)|null $setup what the caller does with the analyzer before the run
      * @return list<string> the issues as `Type file:line:column`, sorted
      */
-    private function analyze(Config $config, Providers $providers, ?string $php_version, bool $is_diff = false): array
-    {
+    private function analyze(
+        Config $config,
+        Providers $providers,
+        ?string $php_version,
+        bool $is_diff = false,
+        ?Closure $setup = null,
+    ): array {
         RuntimeCaches::clearAll();
 
         $project_analyzer = new ProjectAnalyzer($config, $providers);
         if ($php_version !== null) {
             $project_analyzer->setPhpVersion($php_version, 'tests');
+        }
+        if ($setup !== null) {
+            $setup($project_analyzer);
         }
         $project_analyzer->check($config->base_dir, $is_diff);
         $project_analyzer->finish(microtime(true), PSALM_VERSION);

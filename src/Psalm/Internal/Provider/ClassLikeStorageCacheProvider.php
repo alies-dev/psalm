@@ -41,7 +41,7 @@ final class ClassLikeStorageCacheProvider
             $storage_dir . 'EnumCaseStorage.php',
         ];
 
-        $dependencies = [$composerLock];
+        $dependencies = [];
 
         foreach ($dependent_files as $dependent_file_path) {
             if (!file_exists($dependent_file_path)) {
@@ -51,12 +51,21 @@ final class ClassLikeStorageCacheProvider
             $dependencies []= filemtime($dependent_file_path);
         }
 
-        $this->cache = new Cache($config, 'classlike_cache', $dependencies, $mode);
+        $this->cache = new Cache($config, 'classlike_cache', $dependencies, $mode, $composerLock);
     }
 
     public function consolidate(): void
     {
         $this->cache->consolidate();
+    }
+
+    /**
+     * @return array{string, bool}|null see Cache::attachGeneration()
+     * @psalm-capabilities read-props|write-props
+     */
+    public function attachGeneration(CacheGenerationBinding $binding): ?array
+    {
+        return $this->cache->attachGeneration($binding, true);
     }
 
     /** Makes the cache read and write the entries of the analysed PHP version and of the plugins of the analysis */

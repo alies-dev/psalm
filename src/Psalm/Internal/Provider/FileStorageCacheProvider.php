@@ -43,7 +43,7 @@ final class FileStorageCacheProvider
             $storage_dir . 'FunctionLikeParameter.php',
         ];
 
-        $dependencies = [$composerLock];
+        $dependencies = [];
         foreach ($dependent_files as $dependent_file_path) {
             if (!file_exists($dependent_file_path)) {
                 throw new UnexpectedValueException($dependent_file_path . ' must exist');
@@ -52,12 +52,21 @@ final class FileStorageCacheProvider
             $dependencies []= (int) filemtime($dependent_file_path);
         }
 
-        $this->cache = new Cache($config, self::FILE_STORAGE_CACHE_DIRECTORY, $dependencies, $mode);
+        $this->cache = new Cache($config, self::FILE_STORAGE_CACHE_DIRECTORY, $dependencies, $mode, $composerLock);
     }
 
     public function consolidate(): void
     {
         $this->cache->consolidate();
+    }
+
+    /**
+     * @return array{string, bool}|null see Cache::attachGeneration()
+     * @psalm-capabilities read-props|write-props
+     */
+    public function attachGeneration(CacheGenerationBinding $binding): ?array
+    {
+        return $this->cache->attachGeneration($binding, true);
     }
 
     /** Makes the cache read and write the entries of the analysed PHP version and of the plugins of the analysis */

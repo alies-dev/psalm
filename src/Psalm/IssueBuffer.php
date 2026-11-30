@@ -1139,10 +1139,6 @@ final class IssueBuffer
             $project_analyzer->finish($start_time, PSALM_VERSION);
         }
 
-        // Persist the custom taint name->bit mapping on every run that populated the cache (not just full
-        // runs), so cached taint sinks/sources keep matching after the analysis is reused from cache.
-        $project_analyzer->persistCustomTaints();
-
         $min_type_coverage = $codebase->config->min_type_coverage;
 
         // a run of specific files doesn't measure the type coverage of the whole project

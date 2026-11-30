@@ -529,9 +529,13 @@ final class Scanner
     {
         $file_count = count($file_paths);
         $uncached = 0;
+        $uses_cache = $this->codebase->usesStorageCache();
 
         foreach ($file_paths as $file_path) {
-            if (!$this->file_storage_provider->isCached($file_path, $this->file_provider)) {
+            $cached = $uses_cache
+                ? $this->file_storage_provider->isCached($file_path, $this->file_provider)
+                : $this->file_storage_provider->has($file_path);
+            if (!$cached) {
                 ++$uncached;
 
                 if (self::getScanPoolSize($max_pool_size, $file_count, $uncached) === $max_pool_size) {
@@ -745,7 +749,9 @@ final class Scanner
 
         $file_contents = $this->file_provider->getContents($file_path);
 
-        $from_cache = $this->file_storage_provider->has($file_path, $file_contents);
+        $uses_cache = $this->codebase->usesStorageCache();
+        // without the cache only a storage in memory counts
+        $from_cache = $this->file_storage_provider->has($file_path, $uses_cache ? $file_contents : null);
 
         if (Perf\Collector::$enabled) {
             Perf\Collector::setScan($from_cache ? 'reused' : 'cold', strlen($file_contents));
@@ -807,7 +813,7 @@ final class Scanner
         }
 
         if (!$from_cache) {
-            if (!$file_storage->has_visitor_issues && $this->file_storage_provider->cache) {
+            if (!$file_storage->has_visitor_issues && $uses_cache && $this->file_storage_provider->cache) {
                 $this->file_storage_provider->cache->writeToCache($file_storage, $file_contents);
             }
         } else {

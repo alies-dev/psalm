@@ -42,7 +42,7 @@ final class PropertyHookStorageCacheTest extends TestCase
         $storage_dir = dirname(__DIR__, 2) . '/src/Psalm/Storage/';
         // These lists mirror the providers before PropertyStorage and PropertyHookStorage
         // became cache dependencies. Keep this legacy snapshot to seed the old cache namespace.
-        $dependencies = [''];
+        $dependencies = [];
         foreach (['FileStorage', 'FunctionLikeStorage', 'ClassLikeStorage', 'MethodStorage'] as $class) {
             $dependencies[] = filemtime($storage_dir . $class . '.php');
         }

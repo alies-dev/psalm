@@ -36,12 +36,21 @@ final class FileReferenceCacheProvider
 
     public function __construct(Config $config, string $composerLock, CacheMode $mode = CacheMode::Persistent)
     {
-        $this->cache = new Cache($config, 'file_reference', [$composerLock], $mode);
+        $this->cache = new Cache($config, 'file_reference', [], $mode, $composerLock);
     }
 
     public function consolidate(): void
     {
         $this->cache->consolidate();
+    }
+
+    /**
+     * @return array{string, bool}|null see Cache::attachGeneration()
+     * @psalm-capabilities read-props|write-props
+     */
+    public function attachGeneration(CacheGenerationBinding $binding): ?array
+    {
+        return $this->cache->attachGeneration($binding, false);
     }
 
     /** Makes the cache read and write the entries of the analysed PHP version and of the plugins of the analysis */

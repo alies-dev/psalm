@@ -18,6 +18,7 @@ use Psalm\FileSource;
 use Psalm\Internal\Analyzer\FunctionAnalyzer;
 use Psalm\Internal\Analyzer\MethodAnalyzer;
 use Psalm\Internal\Analyzer\StatementsAnalyzer;
+use Psalm\Internal\Codebase\InvalidTaintException;
 use Psalm\Internal\Scanner\DocblockParser;
 use Psalm\Internal\Scanner\ParsedDocblock;
 use Psalm\Internal\Scanner\VarDocblockComment;
@@ -31,7 +32,6 @@ use Psalm\Issue\MissingDocblockType;
 use Psalm\IssueBuffer;
 use Psalm\Type\Atomic\TTemplateParam;
 use Psalm\Type\Union;
-use RuntimeException;
 use UnexpectedValueException;
 
 use function array_pop;
@@ -337,7 +337,7 @@ final class CommentAnalyzer
                 }
                 try {
                     $var_comment->removed_taints |= $codebase->getOrRegisterTaint($param);
-                } catch (RuntimeException $e) {
+                } catch (InvalidTaintException $e) {
                     throw new DocblockParseException($e->getMessage(), 0, $e);
                 }
             }
