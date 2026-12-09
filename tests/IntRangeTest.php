@@ -1947,6 +1947,70 @@ final class IntRangeTest extends TestCase
                     '$z' => 'int<min, 9223372036854775807>|null',
                 ],
             ],
+            'intRangeInGenericWidensToInt' => [
+                'code' => '<?php
+                    /**
+                     * @template T of array-key
+                     */
+                    class Box {
+                        /** @var T */
+                        private $value;
+                        /** @param T $value */
+                        public function __construct($value) { $this->value = $value; }
+                        /** @return T */
+                        public function get() { return $this->value; }
+                    }
+
+                    /** @return Box<int> */
+                    function makeBox(): Box {
+                        /** @var Box<int<0, 5>> */
+                        $box = new Box(3);
+                        return $box;
+                    }',
+            ],
+            'intRangeNegativeInGenericWidensToInt' => [
+                'code' => '<?php
+                    /**
+                     * @template T of array-key
+                     */
+                    class Box {
+                        /** @var T */
+                        private $value;
+                        /** @param T $value */
+                        public function __construct($value) { $this->value = $value; }
+                        /** @return T */
+                        public function get() { return $this->value; }
+                    }
+
+                    /** @return Box<int> */
+                    function makeBox(): Box {
+                        /** @var Box<int<min, -1>> */
+                        $box = new Box(-5);
+                        return $box;
+                    }',
+            ],
+            'intRangeUnionInGenericWidensToDeclaredParam' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     */
+                    final class Box {
+                        /** @param T $value */
+                        public function __construct(public mixed $value) {}
+                    }
+
+                    /** @param Box<int|bool> $box */
+                    function takesBox(Box $box): void {}
+
+                    /** @param Box<int<0, 5>|int<10, 20>|bool> $box */
+                    function f(Box $box): void {
+                        takesBox($box);
+                        /** @psalm-check-type-exact $box = Box<bool|int> */;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
         ];
     }
 
@@ -2443,6 +2507,104 @@ final class IntRangeTest extends TestCase
                         return $a;
                     }',
                 'error_message' => 'InvalidDocblock',
+            ],
+            'intRangeInGenericIsNotWidenedForFixedInheritedParam' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     */
+                    class Box {
+                        /** @param T $value */
+                        public function __construct(public mixed $value) {}
+                    }
+
+                    /** @extends Box<int<0, 5>> */
+                    final class SmallBox extends Box {}
+
+                    /** @param Box<int> $box */
+                    function takesBox(Box $box): void {}
+
+                    function f(SmallBox $box): void {
+                        takesBox($box);
+                    }',
+                'error_message' => 'InvalidArgument',
+            ],
+            'intRangeInGenericKeepsInvarianceThroughInheritance' => [
+                'code' => '<?php
+                    /**
+                     * @template X
+                     * @template Y
+                     */
+                    class Pair {
+                        /**
+                         * @param X $x
+                         * @param Y $y
+                         */
+                        public function __construct(public mixed $x, public mixed $y) {}
+                    }
+
+                    /**
+                     * @template X
+                     * @template Y
+                     * @extends Pair<Y, X>
+                     */
+                    final class Flipped extends Pair {}
+
+                    /** @param Pair<int, string> $pair */
+                    function takesPair(Pair $pair): void {}
+
+                    /** @param Flipped<string, int<0, 5>> $flipped */
+                    function f(Flipped $flipped): void {
+                        takesPair($flipped);
+                    }',
+                'error_message' => 'InvalidArgument',
+            ],
+            'intRangeInGenericWidensArgumentAfterCall' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     */
+                    class Box {
+                        /** @param T $value */
+                        public function __construct(public mixed $value) {}
+                    }
+
+                    /** @param Box<int> $box */
+                    function setNegative(Box $box): void {
+                        $box->value = -100;
+                    }
+
+                    /**
+                     * @param Box<int<0, 5>> $box
+                     * @return int<0, 5>
+                     */
+                    function f(Box $box): int {
+                        setNegative($box);
+                        return $box->value;
+                    }',
+                'error_message' => 'LessSpecificReturnStatement',
+            ],
+            'intRangeInGenericKeepsInvarianceOfOtherMembers' => [
+                'code' => '<?php
+                    class Animal {}
+                    class Dog extends Animal {}
+
+                    /**
+                     * @template T
+                     */
+                    class Box {
+                        /** @param T $value */
+                        public function __construct(public mixed $value) {}
+                    }
+
+                    /** @param Box<Animal|int<0, 5>> $box */
+                    function takesBox(Box $box): void {}
+
+                    /** @param Box<Dog|int<0, 5>> $box */
+                    function f(Box $box): void {
+                        takesBox($box);
+                    }',
+                'error_message' => 'InvalidArgument',
             ],
         ];
     }
