@@ -414,6 +414,55 @@ final class ErrorAfterUpdateTest extends TestCase
                 ],
                 'error_message' => 'InvalidReturnStatement',
             ],
+            'invalidateMethodCallingAMethodOfAClassDeclaredIfItDoesNotExistAfterItsSignatureChange' => [
+                'file_stages' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            if (!class_exists("Foo\A")) {
+                                final class A {
+                                    public static function m() : int {
+                                        return 1;
+                                    }
+                                }
+                            }',
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'B.php' => '<?php
+                            namespace Foo;
+
+                            final class B {
+                                public function foo() : int {
+                                    return A::m();
+                                }
+                            }
+
+                            echo (new B)->foo();',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            if (!class_exists("Foo\A")) {
+                                final class A {
+                                    public static function m() : string {
+                                        return "a";
+                                    }
+                                }
+                            }',
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'B.php' => '<?php
+                            namespace Foo;
+
+                            final class B {
+                                public function foo() : int {
+                                    return A::m();
+                                }
+                            }
+
+                            echo (new B)->foo();',
+                    ],
+                ],
+                'error_message' => 'InvalidReturnStatement',
+            ],
             'invalidateFunctionCallingAFunctionAfterItsSignatureChange' => [
                 'file_stages' => [
                     [

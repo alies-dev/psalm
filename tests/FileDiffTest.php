@@ -1121,7 +1121,7 @@ final class FileDiffTest extends TestCase
                 }',
                 [],
                 [],
-                [],
+                ['bar\a::foo', 'bar\a::bar', 'foo\a::bar'],
                 [],
                 [],
             ],
@@ -1145,7 +1145,7 @@ final class FileDiffTest extends TestCase
                 }',
                 [],
                 [],
-                [],
+                ['bar\a::foo', 'bar\a::bar', 'a::bar'],
                 [],
                 [],
             ],
@@ -2266,6 +2266,80 @@ final class FileDiffTest extends TestCase
                 [],
                 [],
                 [[54, 210], [229, 297]],
+            ],
+            'signatureChangeOfAMethodOfAClassDeclaredIfItDoesNotExist' => [
+                '<?php
+                namespace Foo;
+
+                if (!class_exists("Foo\A")) {
+                    final class A {
+                        public const C = 1;
+
+                        public function m() : int {
+                            return 1;
+                        }
+                    }
+                }
+
+                function bar() : void {
+                    $b = 1;
+                }',
+                '<?php
+                namespace Foo;
+
+                if (!class_exists("Foo\A")) {
+                    final class A {
+                        public const C = 1;
+
+                        public function m() : string {
+                            return "a";
+                        }
+                    }
+                }
+
+                function bar() : void {
+                    $b = 1;
+                }',
+                ['foo\bar'],
+                [],
+                ['foo\a::C', 'foo\a::m', 'foo\a::C', 'foo\a::m'],
+                [[5, 0]],
+                [[54, 319], [338, 406]],
+            ],
+            'unchangedClassDeclaredIfItDoesNotExist' => [
+                '<?php
+                namespace Foo;
+
+                if (!class_exists("Foo\A")) {
+                    final class A {
+                        public function m() : int {
+                            return 1;
+                        }
+                    }
+                }
+
+                function bar() : void {
+                    $b = 1;
+                }',
+                '<?php
+                namespace Foo;
+
+                if (!class_exists("Foo\A")) {
+                    final class A {
+                        public function m() : int {
+                            return 1;
+                        }
+                    }
+                }
+
+                function bar() : void {
+                    $b = 2;
+                }',
+                [],
+                ['foo\bar'],
+                [],
+                [],
+                [[54, 274], [293, 361]],
             ],
             'functionsOfARenamedNamespace' => [
                 '<?php

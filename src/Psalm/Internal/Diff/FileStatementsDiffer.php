@@ -279,8 +279,8 @@ final class FileStatementsDiffer extends AstDiffer
     }
 
     /**
-     * The ids of the constants and functions declared in $nodes, at any depth: a function in
-     * `if (!function_exists(...))` is declared too
+     * The ids of the constants, functions and class members declared in $nodes, at any depth: a function in
+     * `if (!function_exists(...))` or a class in `if (!class_exists(...))` is declared too
      *
      * @param PhpParser\Node|array<PhpParser\Node> $nodes
      * @return list<string>
@@ -315,6 +315,18 @@ final class FileStatementsDiffer extends AstDiffer
             $declared_ids[] = self::getFunctionId($function, $namespace);
         }
 
+        foreach ($node_finder->findInstanceOf($nodes, PhpParser\Node\Stmt\ClassLike::class) as $class) {
+            if ($class->name === null) {
+                continue;
+            }
+
+            $name_lc = strtolower($prefix . $class->name->name);
+
+            foreach ($class->stmts as $class_stmt) {
+                $declared_ids = [...$declared_ids, ...ClassStatementsDiffer::getMemberIds($name_lc, $class_stmt)];
+            }
+        }
+
         return array_values(array_unique($declared_ids));
     }
 
@@ -334,6 +346,7 @@ final class FileStatementsDiffer extends AstDiffer
         return (new PhpParser\NodeFinder())->findFirst(
             $stmt,
             static fn(PhpParser\Node $node): bool => $node instanceof PhpParser\Node\Stmt\Function_
+                || ($node instanceof PhpParser\Node\Stmt\ClassLike && $node->name !== null)
                 || ($node instanceof PhpParser\Node\Expr\FuncCall && self::getDefinedConstantName($node) !== null),
         ) !== null;
     }
