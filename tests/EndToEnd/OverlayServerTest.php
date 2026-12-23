@@ -417,6 +417,15 @@ final class OverlayServerTest extends TestCase
         $this->assertStringContainsString('(' . $kind . ')', $server->getErrorOutput());
     }
 
+    public function testTheServerHasTheDisabledFunctionsOfItsPhp(): void
+    {
+        $this->start([], [], ['-d', 'disable_functions=phpinfo']);
+
+        // the key of the cache has them, and what is recorded is about a PHP without any
+        $answer = $this->ask(self::analyze(1, self::VISIBILITY));
+        $this->assertSame([1, 'references_not_recorded'], self::getOutcome($answer));
+    }
+
     public function testAProjectThatDoesNotFitInTheMemoryIsRefused(): void
     {
         $this->start(['--memory-limit=256M']);
@@ -468,21 +477,29 @@ final class OverlayServerTest extends TestCase
 
     /**
      * @param list<string> $arguments
+     * @param list<string> $php_options
      * @return list<string> with the absolute path of the config, by which waitForProcesses() finds them
      */
-    private function getCommand(array $arguments): array
+    private function getCommand(array $arguments, array $php_options = []): array
     {
-        return [PHP_BINARY, $this->psalm, '-c', self::$project . '/psalm.xml', '--no-progress', ...$arguments];
+        $config = self::$project . '/psalm.xml';
+
+        return [PHP_BINARY, ...$php_options, $this->psalm, '-c', $config, '--no-progress', ...$arguments];
     }
 
     /**
      * @param list<string> $arguments
      * @param array<string, string> $env
+     * @param list<string> $php_options
      */
-    private function createProcess(array $arguments, array $env = [], ?string $input = null): Process
-    {
+    private function createProcess(
+        array $arguments,
+        array $env = [],
+        ?string $input = null,
+        array $php_options = [],
+    ): Process {
         return self::newProcess(
-            $this->getCommand($arguments),
+            $this->getCommand($arguments, $php_options),
             self::$project,
             $env + self::agentEnvVarsToUnset(),
             $input,
@@ -492,10 +509,11 @@ final class OverlayServerTest extends TestCase
     /**
      * @param list<string> $arguments
      * @param array<string, string> $env
+     * @param list<string> $php_options
      */
-    private function start(array $arguments = [], array $env = []): void
+    private function start(array $arguments = [], array $env = [], array $php_options = []): void
     {
-        $this->server = $this->createProcess(['--overlay-server', ...$arguments], $env);
+        $this->server = $this->createProcess(['--overlay-server', ...$arguments], $env, null, $php_options);
         $this->server->setInput($this->input);
         $this->server->start();
     }

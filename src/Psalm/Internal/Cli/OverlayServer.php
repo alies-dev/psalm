@@ -13,6 +13,7 @@ use function extension_loaded;
 use function function_exists;
 use function getenv;
 use function getmypid;
+use function ini_get;
 use function is_array;
 use function is_int;
 use function is_resource;
@@ -120,7 +121,10 @@ final class OverlayServer
      */
     private static function getSnapshotCommand(array $argv): array
     {
-        return [PHP_BINARY, (string) realpath($argv[0] ?? ''), ...array_slice($argv, 1)];
+        // the key of the cache has them, and they can come from the command line of this process
+        $php = [PHP_BINARY, '-d', 'disable_functions=' . (string) ini_get('disable_functions')];
+
+        return [...$php, (string) realpath($argv[0] ?? ''), ...array_slice($argv, 1)];
     }
 
     private function serve(): never
