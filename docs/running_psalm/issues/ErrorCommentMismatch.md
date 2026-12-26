@@ -21,21 +21,4 @@ Expected `error: IssueType "text"`, or a list of such items, on or before a line
 
 Each item takes one error. Suppressed issues, info issues and a `ParseError` don't count.
 
-## Malformed comments
-
-A comment that starts with `error`, or a word at most two letters off, is malformed if a colon or only issue types
-follow and it isn't a valid `// error:` comment:
-
-| Comment | |
-|---|---|
-| `// eror: UndefinedFunction` | malformed |
-| `// Errors: UndefinedFunction` | malformed |
-| `// error@-2: UndefinedFunction` | malformed |
-| `// error (PHP 8): UndefinedFunction` | malformed |
-| `// error UndefinedFunction` | malformed |
-| `/// error: UndefinedFunction` | malformed |
-| `// error handling: see above` | an ordinary comment |
-| `// errors such as UndefinedFunction` | an ordinary comment |
-| `// no error: it is defined` | an ordinary comment |
-
 This issue can't be suppressed or expected by an `// error:` comment.

@@ -148,7 +148,6 @@ function f($value): void {}
 
 - Each item takes one error. The text in quotes is a part of its message, without escapes: quote a shorter part if it holds `",`.
 - An item without an error is an [ErrorCommentMismatch](issues/ErrorCommentMismatch.md). An error without an item fails the run too.
-- A comment that is almost a marker, such as `// eror: X`, `// error@-2: X` or `// error UndefinedFunction`, is an [ErrorCommentMismatch](issues/ErrorCommentMismatch.md#malformed-comments) too.
 - Suppressed issues and info issues don't count. A `ParseError` can't be expected.
 
 ### Expected types
