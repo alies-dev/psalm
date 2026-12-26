@@ -127,7 +127,7 @@ echo strlen($json);                // error: PossiblyFalseArgument
 
 ### Expected errors
 
-An `// error:` or `# error:` comment lists the errors of its line. Alone on a line, it is about the next line of code:
+An `// error:` or `# error:` comment lists the errors of its line. Alone on a line, it is about the next line of code and the docblock between them:
 
 ```php
 nope();         // error: UndefinedFunction
@@ -138,10 +138,17 @@ outer(inner()); // error: UndefinedFunction "outer", UndefinedFunction "inner"
 nope(
     1,
 );
+
+// error: UndefinedDocblockClass
+/**
+ * @param Missing $value
+ */
+function f($value): void {}
 ```
 
 - Each item takes one error. The text in quotes is a part of its message, without escapes: quote a shorter part if it holds `",`.
 - An item without an error is an [ErrorCommentMismatch](issues/ErrorCommentMismatch.md). An error without an item fails the run too.
+- A comment that is almost a marker, such as `// eror: X`, `// error@-2: X` or `// error UndefinedFunction`, is an [ErrorCommentMismatch](issues/ErrorCommentMismatch.md#malformed-comments) too.
 - Suppressed issues and info issues don't count. A `ParseError` can't be expected.
 
 ### Expected types
